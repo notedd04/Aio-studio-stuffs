@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StudioPulse</string>
+    <string name="cd_corner_handle">Open StudioPulse network and browser controls</string>
+    <string name="cd_close_drawer">Close controls drawer</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_forward">Navigate forward</string>
+    <string name="cd_reload">Reload current page</string>
+    <string name="cd_cut_streams">Cut active streams</string>
+    <string name="cd_release_request">Release queued request now</string>
+    <string name="cd_cancel_request">Cancel queued request</string>
+    <string name="cd_new_tab">Open new workspace tab</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="cd_dismiss_alert">Dismiss completion alert</string>
+    <string name="notif_channel_monitor_name">Active AI Run Monitor</string>
+    <string name="notif_channel_monitor_desc">Lightweight status while monitoring an active AI Studio run in the background</string>
+    <string name="notif_channel_complete_name">AI Studio Completions</string>
+    <string name="notif_channel_complete_desc">Alerts when Google AI Studio finishes generating a response while away</string>
+</resources>
