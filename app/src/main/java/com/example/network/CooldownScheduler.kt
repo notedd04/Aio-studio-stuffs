@@ -10,7 +10,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -21,7 +20,7 @@ sealed class GateDecision {
 
 private class PendingGate(
     val item: QueuedRequestItem,
-    val deferred: CompletableDeferred<Boolean> // true = release, false = cancel
+    val deferred: CompletableDeferred<Boolean> // true = thaw/allow, false = drop/freeze-reject
 )
 
 class CooldownScheduler(
@@ -33,19 +32,42 @@ class CooldownScheduler(
     private val _isAppBackgrounded = MutableStateFlow(false)
     val isAppBackgrounded: StateFlow<Boolean> = _isAppBackgrounded.asStateFlow()
 
+    private val _isPageFrozen = MutableStateFlow(false)
+    val isPageFrozen: StateFlow<Boolean> = _isPageFrozen.asStateFlow()
+
+    @Volatile
+    private var fastBootUntilMs: Long = 0L
+
     private val pendingGates = ConcurrentHashMap<String, PendingGate>()
     private val recentDispatches = ConcurrentHashMap<String, Long>()
     private val lastHostDispatchMs = ConcurrentHashMap<String, Long>()
 
+    fun beginFastBoot(durationMs: Long = 3_500L, nowMs: Long = System.currentTimeMillis()) {
+        fastBootUntilMs = nowMs + durationMs.coerceAtLeast(0L)
+        _isPageFrozen.value = false
+    }
+
+    fun isFastBootActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return nowMs < fastBootUntilMs
+    }
+
+    fun setPageFrozen(frozen: Boolean) {
+        _isPageFrozen.value = frozen
+        if (!frozen) {
+            pendingGates.values
+                .filter { !it.item.isBackgroundHold }
+                .forEach { gate -> gate.deferred.complete(true) }
+        }
+    }
+
     fun setAppBackgrounded(backgrounded: Boolean) {
         _isAppBackgrounded.value = backgrounded
         if (!backgrounded) {
-            // Release background-held requests smoothly when user returns if they aren't cancelled
+            // Do NOT blindly flush background-frozen requests on resume if they are stale polling;
+            // cancel stale background holds so they don't pile up and waste data!
             pendingGates.values
                 .filter { it.item.isBackgroundHold }
-                .forEach { gate ->
-                    gate.deferred.complete(true)
-                }
+                .forEach { gate -> gate.deferred.complete(false) }
         }
     }
 
@@ -74,37 +96,53 @@ class CooldownScheduler(
         cellularBytesUsed: Long,
         nowMs: Long = System.currentTimeMillis()
     ): GateDecision {
+        if (settings.mode == GovernorMode.MONITOR_ONLY) {
+            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
+        }
+
+        // Auth & Identity must always work cleanly
+        if (category == TrafficCategory.AUTH_CORE) {
+            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
+        }
+
         val strictActive = when (settings.mode) {
             GovernorMode.MONITOR_ONLY -> false
             GovernorMode.STRICT_ALL -> true
             GovernorMode.ADAPTIVE_CELLULAR -> networkType.isMetered
         }
 
-        if (settings.mode == GovernorMode.MONITOR_ONLY) {
-            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
-        }
-
-        // Never break user login / OAuth core endpoints
-        if (category == TrafficCategory.AUTH_CORE) {
-            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
-        }
-
-        // 1. Cut Telemetry / Analytics
+        // 1. Cut Telemetry / Analytics / Tracking immediately (0 bytes)
         if (category == TrafficCategory.TELEMETRY && settings.blockTelemetry) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Telemetry tracker blocked",
+                reason = "Tracker blocked",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 2. Cut Video / Audio Media Streams
-        if (category == TrafficCategory.MEDIA_STREAM && settings.blockMediaStreams &&
-            (strictActive || settings.mode == GovernorMode.ADAPTIVE_CELLULAR)
-        ) {
+        // 2. Cut Video / Audio Media Streams immediately when protected
+        if (category == TrafficCategory.MEDIA_STREAM && settings.blockMediaStreams && strictActive) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Media stream blocked to protect data plan",
+                reason = "Media stream cut on data plan",
+                estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
+            )
+        }
+
+        // 3. Cut WebFonts immediately when protected
+        if (category == TrafficCategory.FONT && settings.blockFonts && strictActive) {
+            return GateDecision.Reject(
+                action = RequestAction.BLOCKED_STREAM,
+                reason = "Font blocked (system font used)",
+                estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
+            )
+        }
+
+        // 4. Cut Images / Thumbnails immediately when Image Blocker is enabled
+        if (category == TrafficCategory.IMAGE && settings.blockImages && strictActive) {
+            return GateDecision.Reject(
+                action = RequestAction.BLOCKED_STREAM,
+                reason = "Image blocked in Lite mode",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
@@ -112,129 +150,97 @@ class CooldownScheduler(
         val budgetExceeded = networkType.isMetered &&
             cellularBytesUsed >= settings.effectiveBudgetBytes
 
-        // 3. Budget Cap Enforcement (preserve AI completion & core shell recognition)
+        // 5. Hard Data Cap Enforcement
         if (budgetExceeded && category != TrafficCategory.AI_GENERATION) {
-            if (_isAppBackgrounded.value && category == TrafficCategory.POLLING) {
-                return holdInQueue(
-                    url = url,
-                    category = category,
-                    reason = "Data cap reached while away",
-                    waitMs = maxOf(settings.cooldownIntervalMs, 10_000L),
-                    isBackgroundHold = true,
-                    failOnTimeout = true
-                )
-            }
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_BUDGET,
-                reason = "Cellular data plan threshold reached",
+                reason = "Data cap reached",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 4. Duplicate Elimination for polling and repeated rapid asset requests
+        // 6. Duplicate Suppression (prevents SPA retry loops from piling up)
         val fingerprint = "${method.uppercase()}|${url.substringBefore('#')}"
-        val dedupeWindowMs = if (category == TrafficCategory.POLLING) {
-            maxOf(3_000L, settings.cooldownIntervalMs)
-        } else {
-            1_200L
-        }
+        val dedupeWindowMs = maxOf(2_500L, settings.cooldownIntervalMs)
         val prevDispatch = recentDispatches[fingerprint]
         if (settings.deduplicatePolling && strictActive && prevDispatch != null &&
             (nowMs - prevDispatch) < dedupeWindowMs &&
-            (category == TrafficCategory.POLLING || category == TrafficCategory.GENERAL)
+            (category == TrafficCategory.POLLING || category == TrafficCategory.GENERAL || category == TrafficCategory.IMAGE)
         ) {
             return GateDecision.Reject(
                 action = RequestAction.DEDUPLICATED,
-                reason = "Duplicate request suppressed (${(nowMs - prevDispatch)}ms)",
+                reason = "Duplicate blocked (${nowMs - prevDispatch}ms)",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 5. Background Hold when user leaves the app
-        val backgrounded = _isAppBackgrounded.value
-        if (backgrounded && settings.backgroundHoldEnabled && strictActive &&
-            category != TrafficCategory.AI_GENERATION
+        // 7. Page Freeze / Background Freeze: once page loaded or app backgrounded,
+        // freeze idle POLLING & non-essential background fetches at 0 bytes until user interacts
+        val frozenActive = (_isAppBackgrounded.value && settings.backgroundHoldEnabled) ||
+            (_isPageFrozen.value && settings.autoFreezeAfterLoad)
+        if (frozenActive && strictActive &&
+            category != TrafficCategory.AI_GENERATION &&
+            category != TrafficCategory.APP_SHELL
         ) {
-            val holdDuration = maxOf(settings.cooldownIntervalMs, 8_000L)
+            val isBg = _isAppBackgrounded.value
             val released = awaitInQueue(
                 url = url,
                 category = category,
-                reason = "Background hold (awaiting foreground or cooldown)",
-                waitMs = holdDuration,
-                isBackgroundHold = true,
-                failOnTimeout = category == TrafficCategory.POLLING
+                reason = if (isBg) "Frozen in background" else "Page frozen (tap to resume)",
+                waitMs = maxOf(settings.cooldownIntervalMs, 4_000L),
+                isBackgroundHold = isBg,
+                failOnTimeout = true
             )
             return if (released) {
                 recordDispatch(fingerprint, TrafficClassifier.extractHost(url))
                 GateDecision.Proceed(RequestAction.RELEASED_AFTER_COOLDOWN, UUID.randomUUID().toString())
             } else {
                 GateDecision.Reject(
-                    action = RequestAction.HELD_BACKGROUND,
-                    reason = "Held & cancelled in background to save data",
+                    action = if (isBg) RequestAction.HELD_BACKGROUND else RequestAction.FROZEN,
+                    reason = "Frozen at 0 B until resume",
                     estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
                 )
             }
         }
 
-        // 6. Configurable Cooldown Scheduling (e.g., 5s interval) for polling & non-core fetches
+        // 8. Freeze-First Pacing Gate: if cooldown window hasn't cleared, freeze request and DROP on timeout
+        // unless user explicitly thaws it (prevents piling up & burning cellular bundle!).
         val host = TrafficClassifier.extractHost(url)
         val cooldownKey = "$host:${category.name}"
         val cooldownMs = settings.cooldownIntervalMs
-        if (strictActive && cooldownMs > 0L &&
-            (category == TrafficCategory.POLLING || category == TrafficCategory.GENERAL)
+        val fastBooting = isFastBootActive(nowMs)
+        if (strictActive && settings.freezeNonEssential && cooldownMs > 0L &&
+            (category == TrafficCategory.POLLING || (category == TrafficCategory.GENERAL && !fastBooting))
         ) {
             val lastHostTime = lastHostDispatchMs[cooldownKey]
-            if (lastHostTime != null) {
-                val elapsed = nowMs - lastHostTime
-                val waitRemaining = cooldownMs - elapsed
-                if (waitRemaining > 150L) {
-                    val released = awaitInQueue(
-                        url = url,
-                        category = category,
-                        reason = "Cooldown pacing (${waitRemaining / 1000.0}s)",
-                        waitMs = waitRemaining,
-                        isBackgroundHold = false,
-                        failOnTimeout = false
+            if (lastHostTime != null && (nowMs - lastHostTime) < cooldownMs) {
+                val waitWindow = (cooldownMs - (nowMs - lastHostTime)).coerceAtLeast(500L)
+                val released = awaitInQueue(
+                    url = url,
+                    category = category,
+                    reason = "Frozen (${waitWindow / 1000.0}s gate)",
+                    waitMs = waitWindow,
+                    isBackgroundHold = false,
+                    failOnTimeout = true // Critical: NEVER dump piled-up bursts onto cellular!
+                )
+                return if (released) {
+                    recordDispatch(fingerprint, cooldownKey)
+                    GateDecision.Proceed(
+                        RequestAction.RELEASED_AFTER_COOLDOWN,
+                        UUID.randomUUID().toString()
                     )
-                    return if (released) {
-                        recordDispatch(fingerprint, cooldownKey)
-                        GateDecision.Proceed(
-                            RequestAction.RELEASED_AFTER_COOLDOWN,
-                            UUID.randomUUID().toString()
-                        )
-                    } else {
-                        GateDecision.Reject(
-                            action = RequestAction.CANCELLED,
-                            reason = "Cancelled from cooldown queue",
-                            estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
-                        )
-                    }
+                } else {
+                    GateDecision.Reject(
+                        action = RequestAction.FROZEN,
+                        reason = "Frozen & dropped to save bundle",
+                        estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
+                    )
                 }
             }
         }
 
         recordDispatch(fingerprint, cooldownKey)
         return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
-    }
-
-    private suspend fun holdInQueue(
-        url: String,
-        category: TrafficCategory,
-        reason: String,
-        waitMs: Long,
-        isBackgroundHold: Boolean,
-        failOnTimeout: Boolean
-    ): GateDecision {
-        val released = awaitInQueue(url, category, reason, waitMs, isBackgroundHold, failOnTimeout)
-        return if (released) {
-            GateDecision.Proceed(RequestAction.RELEASED_AFTER_COOLDOWN, UUID.randomUUID().toString())
-        } else {
-            GateDecision.Reject(
-                action = RequestAction.BLOCKED_BUDGET,
-                reason = reason,
-                estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
-            )
-        }
     }
 
     private suspend fun awaitInQueue(

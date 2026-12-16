@@ -3,22 +3,16 @@ package com.example.network
 enum class GovernorMode(val label: String, val subtitle: String) {
     ADAPTIVE_CELLULAR(
         label = "Adaptive",
-        subtitle = "Strict guard on cellular, relaxed on Wi-Fi"
+        subtitle = "Freeze & save strictly on cellular, fast on Wi-Fi"
     ),
     STRICT_ALL(
-        label = "Strict Guard",
-        subtitle = "Enforce cooldowns & stream cuts on all networks"
+        label = "Max Freeze",
+        subtitle = "Freeze non-essential traffic on every network"
     ),
     MONITOR_ONLY(
         label = "Monitor",
-        subtitle = "Meter bytes & log traffic without blocking"
+        subtitle = "Meter bytes without blocking"
     )
-}
-
-enum class CornerAnchor(val label: String) {
-    BOTTOM_RIGHT("Bottom Right"),
-    BOTTOM_LEFT("Bottom Left"),
-    TOP_RIGHT("Top Right")
 }
 
 enum class NetworkType(val label: String, val isMetered: Boolean) {
@@ -31,35 +25,48 @@ enum class TrafficCategory(val label: String) {
     AI_GENERATION("AI Run"),
     AUTH_CORE("Auth"),
     APP_SHELL("App Core"),
-    MEDIA_STREAM("Media Stream"),
-    TELEMETRY("Telemetry"),
+    MEDIA_STREAM("Media"),
+    IMAGE("Image"),
+    FONT("Font"),
+    TELEMETRY("Tracker"),
     POLLING("Polling"),
     GENERAL("Asset")
 }
 
 enum class RequestAction(val label: String, val isBlockedOrHeld: Boolean) {
     ALLOWED("Allowed", false),
-    QUEUED_COOLDOWN("Queued", true),
-    RELEASED_AFTER_COOLDOWN("Released", false),
-    DEDUPLICATED("Deduplicated", true),
-    BLOCKED_STREAM("Stream Cut", true),
-    BLOCKED_BUDGET("Budget Cap", true),
-    HELD_BACKGROUND("BG Hold", true),
-    CANCELLED("Cancelled", true)
+    SERVED_FROM_CACHE("Cached 0B", false),
+    DOWNSCALED("Lite Img", false),
+    FROZEN("Frozen", true),
+    RELEASED_AFTER_COOLDOWN("Thawed", false),
+    DEDUPLICATED("Deduped", true),
+    BLOCKED_STREAM("Cut", true),
+    BLOCKED_BUDGET("Cap Cut", true),
+    HELD_BACKGROUND("BG Frozen", true),
+    CANCELLED("Dropped", true)
 }
 
 data class GovernorSettings(
-    val dataBudgetMb: Float = 150f,
+    val dataBudgetMb: Float = 100f,
     val graceBonusMb: Float = 0f,
     val cooldownIntervalMs: Long = 5_000L,
     val mode: GovernorMode = GovernorMode.ADAPTIVE_CELLULAR,
+    val freezeNonEssential: Boolean = true,
+    val autoFreezeAfterLoad: Boolean = true,
+    val lowQualityGate: Boolean = true,
     val blockMediaStreams: Boolean = true,
+    val blockImages: Boolean = false,
+    val blockFonts: Boolean = true,
     val blockTelemetry: Boolean = true,
     val deduplicatePolling: Boolean = true,
     val backgroundHoldEnabled: Boolean = true,
-    val cornerAnchor: CornerAnchor = CornerAnchor.BOTTOM_RIGHT,
+    val cacheStaticBundles: Boolean = true,
+    val saveDataHeaders: Boolean = true,
     val desktopUserAgent: Boolean = false,
-    val notifyOnCompletion: Boolean = true
+    val notifyOnCompletion: Boolean = true,
+    val compressionRelayUrl: String = "",
+    val handleXFraction: Float = 0.94f,
+    val handleYFraction: Float = 0.78f
 ) {
     val effectiveBudgetBytes: Long
         get() = ((dataBudgetMb + graceBonusMb) * 1024f * 1024f).toLong().coerceAtLeast(1_048_576L)
@@ -103,8 +110,10 @@ data class TelemetrySnapshot(
     val sessionBytesConsumed: Long = 0L,
     val cellularBytesConsumed: Long = 0L,
     val estimatedBytesSaved: Long = 0L,
+    val cacheBytesSaved: Long = 0L,
     val blockedCount: Int = 0,
-    val queuedCount: Int = 0,
+    val frozenCount: Int = 0,
+    val cacheHitCount: Int = 0,
     val deduplicatedCount: Int = 0,
     val activeConnections: Int = 0
 )

@@ -11,11 +11,13 @@ import com.example.browser.BrowserEngineController
 import com.example.browser.BrowserUiState
 import com.example.data.BrowserTabEntity
 import com.example.data.DomainRuleEntity
+import com.example.data.DownloadItemEntity
 import com.example.data.RunAlertEntity
 import com.example.network.AiRunStatus
-import com.example.network.CornerAnchor
 import com.example.network.GovernorMode
 import com.example.network.GovernorSettings
+import com.example.network.MediaCollectionMetadata
+import com.example.network.MediaComparisonResult
 import com.example.network.NetworkType
 import com.example.network.QueuedRequestItem
 import com.example.network.TelemetrySnapshot
@@ -29,12 +31,44 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class DrawerSection(val label: String) {
-    GUARD("Guard"),
+enum class SheetTab(val label: String) {
+    EXPLORE("Explore"),
+    SHIELD("Shield"),
     QUEUE("Queue"),
-    BROWSER("Tabs"),
+    TOOLS("Tools")
+}
+
+enum class ToolsSubTab(val label: String) {
+    DOWNLOADS("Downloads"),
+    COMPARE("Compare"),
     ALERTS("Alerts")
 }
+
+data class QuickSite(
+    val name: String,
+    val url: String,
+    val tag: String
+)
+
+val CuratedQuickSites = listOf(
+    QuickSite("AI Studio", "https://aistudio.google.com/", "AI"),
+    QuickSite("YouTube", "https://m.youtube.com/", "Lite"),
+    QuickSite("Spotify", "https://open.spotify.com/", "Lite"),
+    QuickSite("GitHub", "https://github.com/", "Code"),
+    QuickSite("ChatGPT", "https://chatgpt.com/", "AI"),
+    QuickSite("Gemini Docs", "https://ai.google.dev/gemini-api/docs", "Docs"),
+    QuickSite("Wikipedia", "https://en.m.wikipedia.org/", "Wiki"),
+    QuickSite("DuckDuckGo", "https://duckduckgo.com/", "Web")
+)
+
+data class CompareUiState(
+    val isFetching: Boolean = false,
+    val error: String? = null,
+    val slotA: MediaCollectionMetadata? = null,
+    val slotB: MediaCollectionMetadata? = null,
+    val diff: MediaComparisonResult? = null,
+    val statusNote: String? = null
+)
 
 data class StudioPulseUiState(
     val settings: GovernorSettings = GovernorSettings(),
@@ -48,9 +82,14 @@ data class StudioPulseUiState(
     val alerts: List<RunAlertEntity> = emptyList(),
     val latestUnreadAlert: RunAlertEntity? = null,
     val domainRules: List<DomainRuleEntity> = emptyList(),
-    val isDrawerOpen: Boolean = false,
-    val activeSection: DrawerSection = DrawerSection.GUARD,
-    val showCompletionBanner: Boolean = false
+    val downloads: List<DownloadItemEntity> = emptyList(),
+    val compare: CompareUiState = CompareUiState(),
+    val isSheetOpen: Boolean = false,
+    val activeTab: SheetTab = SheetTab.EXPLORE,
+    val toolsSubTab: ToolsSubTab = ToolsSubTab.DOWNLOADS,
+    val showCompletionBanner: Boolean = false,
+    val isPageFrozen: Boolean = false,
+    val relayTestStatus: String? = null
 )
 
 class StudioPulseViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,6 +98,8 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
     private val governor = container.networkGovernor
     private val settingsStore = container.settingsStore
     private val repository = container.repository
+    private val downloadManager = container.downloadManager
+    private val mediaComparator = container.mediaComparator
 
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
     var onRequestFilePicker: ((Array<String>) -> Unit)? = null
@@ -67,17 +108,26 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         context = application,
         governor = governor,
         repository = repository,
+        downloadManager = downloadManager,
         scope = viewModelScope,
         onLaunchFileChooser = { callback, acceptTypes ->
             pendingFileChooserCallback?.onReceiveValue(null)
             pendingFileChooserCallback = callback
             onRequestFilePicker?.invoke(acceptTypes)
+        },
+        onDownloadEnqueued = { _ ->
+            activeTab.value = SheetTab.TOOLS
+            toolsSubTab.value = ToolsSubTab.DOWNLOADS
+            isSheetOpen.value = true
         }
     )
 
-    private val isDrawerOpen = MutableStateFlow(false)
-    private val activeSection = MutableStateFlow(DrawerSection.GUARD)
+    private val isSheetOpen = MutableStateFlow(false)
+    private val activeTab = MutableStateFlow(SheetTab.EXPLORE)
+    private val toolsSubTab = MutableStateFlow(ToolsSubTab.DOWNLOADS)
     private val showCompletionBanner = MutableStateFlow(false)
+    private val compareState = MutableStateFlow(CompareUiState())
+    private val relayTestStatus = MutableStateFlow<String?>(null)
 
     private val baseDataFlow = combine(
         governor.settings,
@@ -99,22 +149,31 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         BrowserDbSlice(aiStatus, browserState, tabs, alerts, latestUnread)
     }
 
+    private val extraDataFlow = combine(
+        repository.domainRules,
+        repository.downloads,
+        compareState,
+        activeTab,
+        toolsSubTab
+    ) { rules, downloads, compare, tab, subTab ->
+        ExtraSlice(rules, downloads, compare, tab, subTab)
+    }
+
+    private val uiControlFlow = combine(
+        isSheetOpen,
+        showCompletionBanner,
+        governor.isPageFrozen,
+        relayTestStatus
+    ) { sheetOpen, banner, pageFrozen, relayStatus ->
+        UiControlsSlice(sheetOpen, banner, pageFrozen, relayStatus)
+    }
+
     val uiState: StateFlow<StudioPulseUiState> = combine(
         baseDataFlow,
         browserAndDbFlow,
-        repository.domainRules,
-        isDrawerOpen,
-        activeSection,
-        showCompletionBanner
-    ) { args ->
-        val base = args[0] as BaseGovernorSlice
-        val brDb = args[1] as BrowserDbSlice
-        @Suppress("UNCHECKED_CAST")
-        val rules = args[2] as List<DomainRuleEntity>
-        val drawerOpen = args[3] as Boolean
-        val section = args[4] as DrawerSection
-        val banner = args[5] as Boolean
-
+        extraDataFlow,
+        uiControlFlow
+    ) { base, brDb, extra, controls ->
         StudioPulseUiState(
             settings = base.settings,
             networkType = base.networkType,
@@ -126,10 +185,15 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
             tabs = brDb.tabs,
             alerts = brDb.alerts,
             latestUnreadAlert = brDb.latestUnread,
-            domainRules = rules,
-            isDrawerOpen = drawerOpen,
-            activeSection = section,
-            showCompletionBanner = banner || (brDb.latestUnread != null && !brDb.aiStatus.isRunning)
+            domainRules = extra.rules,
+            downloads = extra.downloads,
+            compare = extra.compare,
+            isSheetOpen = controls.sheetOpen,
+            activeTab = extra.tab,
+            toolsSubTab = extra.subTab,
+            showCompletionBanner = controls.banner || (brDb.latestUnread != null && !brDb.aiStatus.isRunning),
+            isPageFrozen = controls.pageFrozen,
+            relayTestStatus = controls.relayStatus
         )
     }.stateIn(
         scope = viewModelScope,
@@ -163,18 +227,35 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         pendingFileChooserCallback = null
     }
 
-    fun setDrawerOpen(open: Boolean) {
-        isDrawerOpen.value = open
+    fun setSheetOpen(open: Boolean) {
+        isSheetOpen.value = open
     }
 
-    fun selectSection(section: DrawerSection) {
-        activeSection.value = section
+    fun selectTab(tab: SheetTab) {
+        activeTab.value = tab
+    }
+
+    fun selectToolsSubTab(subTab: ToolsSubTab) {
+        toolsSubTab.value = subTab
+    }
+
+    fun saveHandlePosition(xFraction: Float, yFraction: Float) {
+        updateSettings {
+            it.copy(
+                handleXFraction = xFraction.coerceIn(0f, 1f),
+                handleYFraction = yFraction.coerceIn(0.08f, 0.90f)
+            )
+        }
     }
 
     fun updateSettings(transform: (GovernorSettings) -> GovernorSettings) {
         val updated = transform(governor.settings.value)
         governor.updateSettings(updated)
-        browserController.syncJsPolicy(updated.blockMediaStreams, updated.blockTelemetry)
+        browserController.syncJsPolicy(
+            updated.blockMediaStreams,
+            updated.blockTelemetry,
+            updated.saveDataHeaders
+        )
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveSettings(updated)
         }
@@ -193,13 +274,76 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         updateSettings { it.copy(mode = mode) }
     }
 
-    fun setCornerAnchor(anchor: CornerAnchor) {
-        updateSettings { it.copy(cornerAnchor = anchor) }
-    }
-
     fun toggleDesktopUa(enabled: Boolean) {
         updateSettings { it.copy(desktopUserAgent = enabled) }
         browserController.applyDesktopUserAgent(enabled)
+    }
+
+    fun toggleManualFreeze(freeze: Boolean) = browserController.toggleManualFreeze(freeze)
+
+    fun setCompressionRelayUrl(url: String) {
+        val clean = url.trim()
+        updateSettings { it.copy(compressionRelayUrl = clean) }
+        relayTestStatus.value = if (clean.isBlank()) null else "Saved"
+    }
+
+    fun testCompressionRelay(url: String) {
+        val clean = url.trim()
+        setCompressionRelayUrl(clean)
+        if (clean.isBlank()) {
+            relayTestStatus.value = "Cleared"
+            return
+        }
+        relayTestStatus.value = "Testing…"
+        viewModelScope.launch {
+            val res = governor.testCompressionRelay(clean)
+            relayTestStatus.value = res.fold(
+                onSuccess = { it },
+                onFailure = { "Error: ${it.message ?: "Unreachable"}" }
+            )
+        }
+    }
+
+    fun applyUltraLitePreset() {
+        updateSettings {
+            it.copy(
+                dataBudgetMb = 10f,
+                cooldownIntervalMs = 5_000L,
+                mode = GovernorMode.STRICT_ALL,
+                freezeNonEssential = true,
+                autoFreezeAfterLoad = true,
+                lowQualityGate = true,
+                blockMediaStreams = true,
+                blockImages = true,
+                blockFonts = true,
+                blockTelemetry = true,
+                deduplicatePolling = true,
+                backgroundHoldEnabled = true,
+                cacheStaticBundles = true,
+                saveDataHeaders = true
+            )
+        }
+    }
+
+    fun applyBalancedPreset() {
+        updateSettings {
+            it.copy(
+                dataBudgetMb = 100f,
+                cooldownIntervalMs = 5_000L,
+                mode = GovernorMode.ADAPTIVE_CELLULAR,
+                freezeNonEssential = true,
+                autoFreezeAfterLoad = true,
+                lowQualityGate = true,
+                blockMediaStreams = true,
+                blockImages = false,
+                blockFonts = true,
+                blockTelemetry = true,
+                deduplicatePolling = true,
+                backgroundHoldEnabled = true,
+                cacheStaticBundles = true,
+                saveDataHeaders = true
+            )
+        }
     }
 
     fun grantGraceBurst() {
@@ -209,15 +353,15 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun cutActiveStreams() {
-        governor.abortAllActiveStreams()
-    }
+    fun cutActiveStreams() = governor.abortAllActiveStreams()
 
     fun releaseQueued(id: String) = governor.releaseQueuedRequest(id)
 
     fun cancelQueued(id: String) = governor.cancelQueuedRequest(id)
 
     fun releaseAllQueued() = governor.releaseAllQueued()
+
+    fun cancelAllQueued() = governor.cancelAllQueued()
 
     fun resetSessionCounters() {
         governor.resetSessionCounters()
@@ -241,10 +385,10 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
 
     fun openUrl(url: String) {
         browserController.loadUrl(url)
-        isDrawerOpen.value = false
+        isSheetOpen.value = false
     }
 
-    fun createNewTab(url: String = BrowserUiState.AI_STUDIO_URL, title: String = "New Workspace") {
+    fun createNewTab(url: String = BrowserUiState.AI_STUDIO_URL, title: String = "New Tab") {
         val newTab = BrowserTabEntity(
             id = "tab_${UUID.randomUUID().toString().take(8)}",
             title = title,
@@ -256,12 +400,12 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
             repository.setActiveTab(newTab.id)
         }
         browserController.switchToTab(newTab)
-        isDrawerOpen.value = false
+        isSheetOpen.value = false
     }
 
     fun switchTab(tab: BrowserTabEntity) {
         browserController.switchToTab(tab)
-        isDrawerOpen.value = false
+        isSheetOpen.value = false
     }
 
     fun closeTab(tabId: String) {
@@ -279,6 +423,81 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
                     browserController.switchToTab(next)
                 }
             }
+        }
+    }
+
+    // --- Built-in Metered Downloader Actions ---
+    fun enqueueDownload(url: String) {
+        downloadManager.enqueueDownload(url.trim())
+    }
+
+    fun resumeDownload(id: String) = downloadManager.resumeDownload(id)
+
+    fun pauseDownload(id: String) = downloadManager.pauseDownload(id)
+
+    fun deleteDownload(id: String) = downloadManager.deleteDownload(id)
+
+    // --- Spotify & YouTube Lite Fetch & Compare ---
+    fun fetchIntoCompareSlot(url: String, isSlotA: Boolean) {
+        if (url.isBlank()) return
+        compareState.value = compareState.value.copy(isFetching = true, error = null, statusNote = null)
+        viewModelScope.launch {
+            val result = mediaComparator.fetchLightweightMetadata(url)
+            result.fold(
+                onSuccess = { meta ->
+                    val cur = compareState.value
+                    val nextA = if (isSlotA) meta else cur.slotA
+                    val nextB = if (!isSlotA) meta else cur.slotB
+                    val diff = if (nextA != null && nextB != null) {
+                        mediaComparator.compareCollections(nextA, nextB)
+                    } else null
+                    compareState.value = cur.copy(
+                        isFetching = false,
+                        slotA = nextA,
+                        slotB = nextB,
+                        diff = diff,
+                        statusNote = "${meta.source}: ${meta.tracks.size} items (${meta.bytesFetched / 1024} KB)"
+                    )
+                },
+                onFailure = { err ->
+                    compareState.value = compareState.value.copy(
+                        isFetching = false,
+                        error = err.message ?: "Metadata fetch failed"
+                    )
+                }
+            )
+        }
+    }
+
+    fun exportCompareReport() {
+        val cur = compareState.value
+        val a = cur.slotA ?: return
+        val sb = StringBuilder()
+        sb.appendLine("StudioPulse Lite Metadata Report")
+        sb.appendLine("A: ${a.title} (${a.tracks.size} items)")
+        cur.slotB?.let { b ->
+            sb.appendLine("B: ${b.title} (${b.tracks.size} items)")
+        }
+        cur.diff?.let { diff ->
+            sb.appendLine("\n--- IN BOTH (${diff.inBoth.size}) ---")
+            diff.inBoth.forEach { sb.appendLine("= ${it.title} - ${it.artist}") }
+            sb.appendLine("\n--- ONLY IN A (${diff.onlyInA.size}) ---")
+            diff.onlyInA.forEach { sb.appendLine("+ ${it.title} - ${it.artist}") }
+            sb.appendLine("\n--- ONLY IN B (${diff.onlyInB.size}) ---")
+            diff.onlyInB.forEach { sb.appendLine("- ${it.title} - ${it.artist}") }
+        } ?: run {
+            sb.appendLine("\n--- TRACKS ---")
+            a.tracks.forEach { sb.appendLine("• ${it.title} - ${it.artist} ${it.durationLabel}") }
+        }
+
+        viewModelScope.launch {
+            val uri = downloadManager.saveTextExport(
+                "studiopulse_compare_${System.currentTimeMillis()}.txt",
+                sb.toString()
+            )
+            compareState.value = cur.copy(
+                statusNote = if (uri != null) "Saved report to Downloads" else "Export failed"
+            )
         }
     }
 
@@ -324,5 +543,20 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         val tabs: List<BrowserTabEntity>,
         val alerts: List<RunAlertEntity>,
         val latestUnread: RunAlertEntity?
+    )
+
+    private data class ExtraSlice(
+        val rules: List<DomainRuleEntity>,
+        val downloads: List<DownloadItemEntity>,
+        val compare: CompareUiState,
+        val tab: SheetTab,
+        val subTab: ToolsSubTab
+    )
+
+    private data class UiControlsSlice(
+        val sheetOpen: Boolean,
+        val banner: Boolean,
+        val pageFrozen: Boolean,
+        val relayStatus: String?
     )
 }

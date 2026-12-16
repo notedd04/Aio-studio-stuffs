@@ -2,7 +2,11 @@ package com.example.browser
 
 object PulseBridgeScript {
 
-    fun buildDocumentStartScript(blockMediaInitially: Boolean, blockTelemetryInitially: Boolean): String = """
+    fun buildDocumentStartScript(
+        blockMediaInitially: Boolean,
+        blockTelemetryInitially: Boolean,
+        saveDataInitially: Boolean
+    ): String = """
         (function() {
           if (window.__studioPulseInstalled) return;
           window.__studioPulseInstalled = true;
@@ -12,8 +16,58 @@ object PulseBridgeScript {
 
           window.__spPolicy = {
             blockMedia: $blockMediaInitially,
-            blockTelemetry: $blockTelemetryInitially
+            blockTelemetry: $blockTelemetryInitially,
+            saveData: $saveDataInitially,
+            frozen: false
           };
+
+          window.__setPulseFrozen = function(frozen) {
+            window.__spPolicy.frozen = !!frozen;
+          };
+
+          // Freeze background polling intervals & animation frames while page is idle-frozen
+          var origSetInterval = window.setInterval;
+          if (origSetInterval) {
+            window.setInterval = function(fn, delay) {
+              var args = Array.prototype.slice.call(arguments, 2);
+              return origSetInterval(function() {
+                if (window.__spPolicy.frozen && !domRunActive) return;
+                if (typeof fn === 'function') return fn.apply(this, args);
+              }, delay);
+            };
+          }
+          var origRAF = window.requestAnimationFrame;
+          if (origRAF) {
+            var lastFrozenFrame = 0;
+            window.requestAnimationFrame = function(cb) {
+              return origRAF(function(ts) {
+                if (window.__spPolicy.frozen && !domRunActive) {
+                  if (ts - lastFrozenFrame < 1000) return;
+                  lastFrozenFrame = ts;
+                }
+                return cb(ts);
+              });
+            };
+          }
+
+          // Signal Save-Data & constrained bandwidth to SPAs (AI Studio, YouTube, Spotify)
+          if (window.__spPolicy.saveData) {
+            try {
+              Object.defineProperty(navigator, 'connection', {
+                configurable: true,
+                get: function() {
+                  return {
+                    saveData: true,
+                    effectiveType: '2g',
+                    downlink: 0.25,
+                    rtt: 450,
+                    addEventListener: function() {},
+                    removeEventListener: function() {}
+                  };
+                }
+              });
+            } catch (e) {}
+          }
 
           window.__spPendingGates = Object.create(null);
           window.__spActiveAborts = new Set();
@@ -21,9 +75,10 @@ object PulseBridgeScript {
           window.__spEventSources = new Set();
           var gateSeq = 0;
 
-          window.__updatePulsePolicy = function(blockMedia, blockTelemetry) {
+          window.__updatePulsePolicy = function(blockMedia, blockTelemetry, saveData) {
             window.__spPolicy.blockMedia = !!blockMedia;
             window.__spPolicy.blockTelemetry = !!blockTelemetry;
+            window.__spPolicy.saveData = !!saveData;
             if (window.__spPolicy.blockMedia) {
               purgeMediaElements();
             }
@@ -108,7 +163,34 @@ object PulseBridgeScript {
             }
           }
 
-          // 1. Instrument window.fetch
+          // Strip prefetch/preload/prerender tags and high-DPI srcset attributes before Chromium fetches them
+          function stripPrefetchTags() {
+            try {
+              var links = document.querySelectorAll('link[rel="prefetch"], link[rel="preload"], link[rel="prerender"], link[rel="modulepreload"]');
+              links.forEach(function(el) {
+                if (el.parentNode) el.parentNode.removeChild(el);
+              });
+              if (window.__spPolicy.saveData) {
+                var imgs = document.querySelectorAll('img[srcset], source[srcset]');
+                imgs.forEach(function(el) {
+                  el.removeAttribute('srcset');
+                });
+              }
+            } catch (e) {}
+          }
+
+          function isTelemetryUrl(url) {
+            var u = String(url || '').toLowerCase();
+            return u.indexOf('analytics') !== -1 ||
+                   u.indexOf('doubleclick') !== -1 ||
+                   u.indexOf('/log_event') !== -1 ||
+                   u.indexOf('/gen_204') !== -1 ||
+                   u.indexOf('qoe?') !== -1 ||
+                   u.indexOf('telemetry') !== -1 ||
+                   u.indexOf('sentry.io') !== -1;
+          }
+
+          // 1. Instrument window.fetch with Freeze Gate
           var origFetch = window.fetch;
           if (origFetch) {
             window.fetch = function(input, init) {
@@ -118,7 +200,10 @@ object PulseBridgeScript {
 
               return requestGate(url, method, 'fetch').then(function(decision) {
                 if (!decision.allowed) {
-                  return Promise.reject(new DOMException(decision.reason || 'Blocked by StudioPulse', 'AbortError'));
+                  if (isTelemetryUrl(url)) {
+                    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+                  }
+                  return Promise.reject(new DOMException(decision.reason || 'Frozen by StudioPulse', 'AbortError'));
                 }
 
                 var controller = new AbortController();
@@ -203,7 +288,31 @@ object PulseBridgeScript {
             };
           }
 
-          // 2. Instrument navigator.sendBeacon (suppress telemetry beacons when enabled)
+          // 2. Instrument XMLHttpRequest (blocks telemetry/frozen XHR before send)
+          if (window.XMLHttpRequest) {
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+              this.__spMethod = method || 'GET';
+              this.__spUrl = String(url || '');
+              return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function(body) {
+              var xhr = this;
+              var url = xhr.__spUrl || '';
+              var method = xhr.__spMethod || 'GET';
+              if (!url) return origSend.apply(xhr, arguments);
+              requestGate(url, method, 'xhr').then(function(decision) {
+                if (!decision.allowed) {
+                  try { xhr.abort(); } catch (e) {}
+                  return;
+                }
+                try { origSend.call(xhr, body); } catch (e) {}
+              });
+            };
+          }
+
+          // 3. Block navigator.sendBeacon
           if (navigator.sendBeacon) {
             var origBeacon = navigator.sendBeacon.bind(navigator);
             navigator.sendBeacon = function(url, data) {
@@ -215,7 +324,7 @@ object PulseBridgeScript {
             };
           }
 
-          // 3. Track EventSource & WebSocket for active stream killing
+          // 4. Track EventSource & WebSocket
           if (window.EventSource) {
             var OrigES = window.EventSource;
             window.EventSource = function(url, config) {
@@ -248,7 +357,7 @@ object PulseBridgeScript {
             window.WebSocket.prototype = OrigWS.prototype;
           }
 
-          // 4. Media Element Blocker (<video>, <audio>)
+          // 5. Media Element Blocker
           function purgeMediaElements() {
             if (!window.__spPolicy.blockMedia) return;
             try {
@@ -278,7 +387,7 @@ object PulseBridgeScript {
             };
           }
 
-          // 5. DOM Observer for AI Studio Run/Stop button transitions & media insertions
+          // 6. DOM Observer for AI Studio Run/Stop + prefetch removal
           var domRunActive = false;
           function checkAiStudioDom() {
             try {
@@ -301,15 +410,47 @@ object PulseBridgeScript {
 
           if (window.MutationObserver) {
             var obs = new MutationObserver(function() {
+              stripPrefetchTags();
               if (window.__spPolicy.blockMedia) purgeMediaElements();
               checkAiStudioDom();
             });
             document.addEventListener('DOMContentLoaded', function() {
+              stripPrefetchTags();
               if (document.documentElement) {
                 obs.observe(document.documentElement, { childList: true, subtree: true });
               }
             }, { once: true });
           }
+
+          // 7. Meter native Chromium HTTP/2 + Brotli resource transfers accurately
+          if (window.PerformanceObserver) {
+            try {
+              var perfObs = new PerformanceObserver(function(list) {
+                var entries = list.getEntries();
+                for (var i = 0; i < entries.length; i++) {
+                  var e = entries[i];
+                  if (e && e.transferSize > 0 && e.name) {
+                    try { bridge.onBytesTransferred(e.name, 'GET', e.transferSize); } catch (err) {}
+                  }
+                }
+              });
+              perfObs.observe({ entryTypes: ['resource'] });
+            } catch (e) {}
+          }
+
+          var lastInteractionMs = 0;
+          function notifyInteraction() {
+            var now = Date.now();
+            if (now - lastInteractionMs > 600) {
+              lastInteractionMs = now;
+              window.__spPolicy.frozen = false;
+              try { bridge.onUserInteraction(); } catch (e) {}
+            }
+          }
+          window.addEventListener('touchstart', notifyInteraction, { passive: true, capture: true });
+          window.addEventListener('pointerdown', notifyInteraction, { passive: true, capture: true });
+          window.addEventListener('scroll', notifyInteraction, { passive: true, capture: true });
+          window.addEventListener('keydown', notifyInteraction, { passive: true, capture: true });
         })();
     """.trimIndent()
 }

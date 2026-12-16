@@ -17,7 +17,8 @@ class PulseJsBridge(
     private val webViewProvider: () -> WebView?,
     private val governor: NetworkGovernor,
     private val repository: StudioPulseRepository,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val onInteractionCallback: () -> Unit = {}
 ) {
 
     @JavascriptInterface
@@ -83,5 +84,10 @@ class PulseJsBridge(
     @JavascriptInterface
     fun onActiveStreamCountChanged(count: Int) {
         governor.updateActiveStreamCount(count)
+    }
+
+    @JavascriptInterface
+    fun onUserInteraction() {
+        onInteractionCallback()
     }
 }

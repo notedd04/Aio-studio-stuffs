@@ -7,9 +7,12 @@ object TrafficClassifier {
     private val authHosts = listOf(
         "accounts.google.com",
         "accounts.youtube.com",
+        "accounts.spotify.com",
         "myaccount.google.com",
         "oauth2.googleapis.com",
-        "signin.google.com"
+        "signin.google.com",
+        "github.com/login",
+        "github.com/session"
     )
 
     private val authPathHints = listOf(
@@ -18,7 +21,9 @@ object TrafficClassifier {
         "/servicelogin",
         "/accounts/",
         "/webauthn",
-        "/recaptcha"
+        "/recaptcha",
+        "/login",
+        "/authorize"
     )
 
     private val aiGenerationHints = listOf(
@@ -35,17 +40,24 @@ object TrafficClassifier {
 
     private val mediaHosts = listOf(
         "googlevideo.com",
-        "youtube.com/embed",
-        "youtu.be",
-        "vimeo.com",
-        "twitch.tv",
-        "cloudfront.net/video",
-        "akamaized.net"
+        "videoplayback",
+        "audio-fa.scdn.co",
+        "audio4-fa.scdn.co",
+        "akamaized.net",
+        "vimeo.com/video"
     )
 
     private val mediaExtensions = listOf(
         ".m3u8", ".mpd", ".ts", ".m4s", ".mp4", ".webm", ".mkv", ".mov",
         ".avi", ".flv", ".mp3", ".aac", ".ogg", ".wav", ".flac"
+    )
+
+    private val imageExtensions = listOf(
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic"
+    )
+
+    private val fontExtensions = listOf(
+        ".woff2", ".woff", ".ttf", ".otf", ".eot"
     )
 
     private val telemetryHosts = listOf(
@@ -59,18 +71,25 @@ object TrafficClassifier {
         "firebaselogging",
         "crashlytics",
         "clarity.ms",
-        "pagead2."
+        "pagead2.",
+        "sentry.io",
+        "pixel.spotify.com",
+        "adeventtracker.spotify.com"
     )
 
     private val telemetryPathHints = listOf(
         "/log?",
+        "/log_event",
+        "/api/stats/",
+        "/ptracking",
         "/gen_204",
         "/clientmetrics",
         "/csp-report",
         "/collect?",
         "/beacon",
         "/telemetry",
-        "/jserror"
+        "/jserror",
+        ".map"
     )
 
     private val pollingPathHints = listOf(
@@ -80,7 +99,10 @@ object TrafficClassifier {
         "/ping",
         "/poll",
         "checkstatus",
-        "activitylog"
+        "activitylog",
+        "qoe?",
+        "playback_telemetry",
+        "melody"
     )
 
     private val shellExtensions = listOf(
@@ -101,43 +123,66 @@ object TrafficClassifier {
         }
 
         // 1. Auth & Identity must never be broken
-        if (authHosts.any { host.contains(it) } || authPathHints.any { lower.contains(it) }) {
+        if (authHosts.any { host.contains(it) || lower.contains(it) } ||
+            authPathHints.any { lower.contains(it) }
+        ) {
             return TrafficCategory.AUTH_CORE
         }
 
-        // 2. Telemetry / Analytics / Ad beacons
+        // 2. Telemetry / Analytics / Ad beacons / YouTube & Spotify trackers
         if (telemetryHosts.any { host.contains(it) } || telemetryPathHints.any { lower.contains(it) }) {
             return TrafficCategory.TELEMETRY
         }
 
-        // 3. Video / Audio / Media streams
         val mime = mimeHint?.lowercase().orEmpty()
         val accept = acceptHeader?.lowercase().orEmpty()
+
+        // 3. Video / Audio / Media streams
         if (mime.startsWith("video/") || mime.startsWith("audio/") ||
             mime.contains("mpegurl") || mime.contains("dash+xml") ||
             accept.startsWith("video/") || accept.startsWith("audio/") ||
             mediaHosts.any { lower.contains(it) } ||
-            mediaExtensions.any { ext -> path.endsWith(ext) || lower.contains("$ext?") } ||
-            lower.contains("videoplayback")
+            mediaExtensions.any { ext -> path.endsWith(ext) || lower.contains("$ext?") }
         ) {
             return TrafficCategory.MEDIA_STREAM
         }
 
-        // 4. AI Studio RPC / Generation streams
+        // 4. WebFonts
+        if (mime.startsWith("font/") || mime.contains("font-woff") ||
+            fontExtensions.any { path.endsWith(it) } ||
+            host.contains("fonts.gstatic.com")
+        ) {
+            return TrafficCategory.FONT
+        }
+
+        // 5. Images & Thumbnails
+        if (mime.startsWith("image/") || imageExtensions.any { path.endsWith(it) } ||
+            host.contains("i.ytimg.com") || host.contains("i.scdn.co")
+        ) {
+            return TrafficCategory.IMAGE
+        }
+
+        // 6. AI Studio RPC / Generation streams
         if (aiGenerationHints.any { lower.contains(it) } ||
             (host.contains("aistudio.google.com") && method.equals("POST", ignoreCase = true))
         ) {
             return TrafficCategory.AI_GENERATION
         }
 
-        // 5. Heartbeat / Polling
+        // 7. Heartbeat / Polling / QoE
         if (pollingPathHints.any { lower.contains(it) }) {
             return TrafficCategory.POLLING
         }
 
-        // 6. Core SPA shell scripts/styles/document
-        if ((host.contains("aistudio.google.com") || host.contains("gstatic.com")) &&
-            (shellExtensions.any { path.endsWith(it) } || path == "/" || path.isEmpty() || !path.contains('.'))
+        // 8. Core SPA shell scripts/styles/wasm/document across any CDN host
+        if (shellExtensions.any { path.endsWith(it) } ||
+            ((host.contains("aistudio.google.com") ||
+                host.contains("gstatic.com") ||
+                host.contains("youtube.com") ||
+                host.contains("spotify.com") ||
+                host.contains("github.com") ||
+                host.contains("chatgpt.com")) &&
+                (path == "/" || path.isEmpty() || !path.contains('.')))
         ) {
             return TrafficCategory.APP_SHELL
         }
@@ -148,11 +193,13 @@ object TrafficClassifier {
     fun estimateSavedBytes(category: TrafficCategory, contentLengthHeader: Long = -1L): Long {
         if (contentLengthHeader > 0L) return contentLengthHeader
         return when (category) {
-            TrafficCategory.MEDIA_STREAM -> 1_850_000L // typical video/media chunk
-            TrafficCategory.TELEMETRY -> 12_000L
-            TrafficCategory.POLLING -> 8_500L
+            TrafficCategory.MEDIA_STREAM -> 2_100_000L
+            TrafficCategory.IMAGE -> 185_000L
+            TrafficCategory.FONT -> 95_000L
+            TrafficCategory.TELEMETRY -> 14_000L
+            TrafficCategory.POLLING -> 10_000L
             TrafficCategory.GENERAL -> 65_000L
-            else -> 16_000L
+            else -> 18_000L
         }
     }
 

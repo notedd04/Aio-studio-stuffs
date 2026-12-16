@@ -10,6 +10,7 @@ import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -23,7 +24,9 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.data.BrowserTabEntity
+import com.example.data.DownloadManagerEngine
 import com.example.data.StudioPulseRepository
+import com.example.network.GovernorMode
 import com.example.network.NetworkGovernor
 import java.io.File
 import java.io.FileInputStream
@@ -56,8 +59,10 @@ class BrowserEngineController(
     private val context: Context,
     private val governor: NetworkGovernor,
     private val repository: StudioPulseRepository,
+    private val downloadManager: DownloadManagerEngine,
     private val scope: CoroutineScope,
-    private val onLaunchFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit
+    private val onLaunchFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit,
+    private val onDownloadEnqueued: (String) -> Unit
 ) {
     private val _state = MutableStateFlow(BrowserUiState())
     val state: StateFlow<BrowserUiState> = _state.asStateFlow()
@@ -65,14 +70,70 @@ class BrowserEngineController(
     private val webViews = mutableMapOf<String, WebView>()
     private val stateDir = File(context.filesDir, "tab_states").apply { mkdirs() }
     private var serviceWorkerHooked = false
+    private var freezeTimerJob: kotlinx.coroutines.Job? = null
 
     private val jsBridge = PulseJsBridge(
         context = context,
         webViewProvider = { getActiveWebView() },
         governor = governor,
         repository = repository,
-        scope = scope
+        scope = scope,
+        onInteractionCallback = { onUserInteractionThaw() }
     )
+
+    fun attachActiveWebView(host: android.widget.FrameLayout) {
+        val tabId = _state.value.activeTabId
+        val target = getOrCreateWebView(tabId, _state.value.currentUrl)
+        if (host.childCount == 1 && host.getChildAt(0) === target) return
+        host.removeAllViews()
+        (target.parent as? ViewGroup)?.removeView(target)
+        host.addView(
+            target,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    fun onUserInteractionThaw() {
+        governor.setPageFrozen(false)
+        getActiveWebView()?.post {
+            getActiveWebView()?.evaluateJavascript(
+                "if(window.__setPulseFrozen){window.__setPulseFrozen(false);}",
+                null
+            )
+        }
+        scheduleIdleFreeze(4_500L)
+    }
+
+    fun toggleManualFreeze(freeze: Boolean) {
+        freezeTimerJob?.cancel()
+        governor.setPageFrozen(freeze)
+        getActiveWebView()?.post {
+            getActiveWebView()?.evaluateJavascript(
+                "if(window.__setPulseFrozen){window.__setPulseFrozen($freeze);}",
+                null
+            )
+        }
+    }
+
+    private fun scheduleIdleFreeze(delayMs: Long = 2_500L) {
+        freezeTimerJob?.cancel()
+        if (!governor.settings.value.autoFreezeAfterLoad) return
+        freezeTimerJob = scope.launch {
+            kotlinx.coroutines.delay(delayMs)
+            if (!governor.aiRunStatus.value.isRunning && governor.settings.value.autoFreezeAfterLoad) {
+                governor.setPageFrozen(true)
+                getActiveWebView()?.post {
+                    getActiveWebView()?.evaluateJavascript(
+                        "if(window.__setPulseFrozen){window.__setPulseFrozen(true);}",
+                        null
+                    )
+                }
+            }
+        }
+    }
 
     init {
         hookServiceWorkerController()
@@ -84,6 +145,11 @@ class BrowserEngineController(
                         null
                     )
                 }
+            }
+        }
+        scope.launch {
+            governor.networkType.collect {
+                syncWebViewImageBlocking()
             }
         }
     }
@@ -118,15 +184,17 @@ class BrowserEngineController(
         webViews[tabId] = wv
 
         val restored = restoreTabState(tabId, wv)
-        if (!restored) {
-            wv.loadUrl(initialUrl)
-        } else if (wv.url.isNullOrBlank()) {
+        if (!restored || wv.url.isNullOrBlank()) {
             wv.loadUrl(initialUrl)
         }
         return wv
     }
 
     fun switchToTab(tab: BrowserTabEntity) {
+        val prevWv = getActiveWebView()
+        if (prevWv != null && tab.id != _state.value.activeTabId) {
+            prevWv.onPause()
+        }
         _state.update {
             it.copy(
                 activeTabId = tab.id,
@@ -138,6 +206,7 @@ class BrowserEngineController(
             repository.setActiveTab(tab.id)
         }
         val wv = getOrCreateWebView(tab.id, tab.url)
+        wv.onResume()
         syncNavState(wv)
     }
 
@@ -147,7 +216,7 @@ class BrowserEngineController(
         val normalized = when {
             trimmed.startsWith("https://") || trimmed.startsWith("http://") -> trimmed
             trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
-            else -> "https://www.google.com/search?q=${Uri.encode(trimmed)}"
+            else -> "https://duckduckgo.com/?q=${Uri.encode(trimmed)}"
         }
         getActiveWebView()?.loadUrl(normalized)
     }
@@ -173,6 +242,7 @@ class BrowserEngineController(
 
     fun clearCacheKeepAuth() {
         getActiveWebView()?.clearCache(true)
+        governor.clearBundleCache()
     }
 
     fun applyDesktopUserAgent(enabled: Boolean) {
@@ -182,13 +252,26 @@ class BrowserEngineController(
         getActiveWebView()?.reload()
     }
 
-    fun syncJsPolicy(blockMedia: Boolean, blockTelemetry: Boolean) {
+    fun syncJsPolicy(blockMedia: Boolean, blockTelemetry: Boolean, saveData: Boolean) {
+        syncWebViewImageBlocking()
         webViews.values.forEach { wv ->
             wv.post {
                 wv.evaluateJavascript(
-                    "if(window.__updatePulsePolicy){window.__updatePulsePolicy($blockMedia,$blockTelemetry);}",
+                    "if(window.__updatePulsePolicy){window.__updatePulsePolicy($blockMedia,$blockTelemetry,$saveData);}",
                     null
                 )
+            }
+        }
+    }
+
+    private fun syncWebViewImageBlocking() {
+        val settings = governor.settings.value
+        val strict = settings.mode == GovernorMode.STRICT_ALL ||
+            (settings.mode == GovernorMode.ADAPTIVE_CELLULAR && governor.networkType.value.isMetered)
+        val blockImages = strict && settings.blockImages
+        webViews.values.forEach { wv ->
+            wv.post {
+                wv.settings.blockNetworkImage = blockImages
             }
         }
     }
@@ -198,7 +281,6 @@ class BrowserEngineController(
         if (isBackgrounded) {
             CookieManager.getInstance().flush()
             saveTabState(_state.value.activeTabId, wv)
-            // Keep WebView alive only when an active AI generation is running so completion notification fires
             if (!governor.aiRunStatus.value.isRunning) {
                 wv?.onPause()
             }
@@ -249,6 +331,10 @@ class BrowserEngineController(
                 setAcceptThirdPartyCookies(webViewInstance, true)
             }
 
+            val cur = governor.settings.value
+            val strict = cur.mode == GovernorMode.STRICT_ALL ||
+                (cur.mode == GovernorMode.ADAPTIVE_CELLULAR && governor.networkType.value.isMetered)
+
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -263,8 +349,9 @@ class BrowserEngineController(
                 allowContentAccess = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 mediaPlaybackRequiresUserGesture = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-                configureUserAgent(this, governor.settings.value.desktopUserAgent)
+                blockNetworkImage = strict && cur.blockImages
+                cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                configureUserAgent(this, cur.desktopUserAgent)
             }
 
             if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
@@ -281,12 +368,22 @@ class BrowserEngineController(
                 }
             }
 
+            setDownloadListener { url, _, contentDisposition, mimetype, _ ->
+                val guessed = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                downloadManager.enqueueDownload(
+                    url = url,
+                    suggestedFileName = guessed,
+                    mimeType = mimetype
+                )
+                onDownloadEnqueued(guessed)
+            }
+
             addJavascriptInterface(jsBridge, "StudioPulseBridge")
 
-            val currentPolicy = governor.settings.value
             val startScript = PulseBridgeScript.buildDocumentStartScript(
-                blockMediaInitially = currentPolicy.blockMediaStreams,
-                blockTelemetryInitially = currentPolicy.blockTelemetry
+                blockMediaInitially = cur.blockMediaStreams,
+                blockTelemetryInitially = cur.blockTelemetry,
+                saveDataInitially = cur.saveDataHeaders
             )
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
@@ -322,6 +419,8 @@ class BrowserEngineController(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     val activeUrl = url ?: return
+                    freezeTimerJob?.cancel()
+                    governor.beginFastBoot(3_500L)
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view?.evaluateJavascript(startScript, null)
                     }
@@ -340,7 +439,7 @@ class BrowserEngineController(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     CookieManager.getInstance().flush()
                     val finishedUrl = url ?: _state.value.currentUrl
-                    val finishedTitle = view?.title?.takeIf { it.isNotBlank() } ?: "Google AI Studio"
+                    val finishedTitle = view?.title?.takeIf { it.isNotBlank() } ?: "StudioPulse"
                     if (tabId == _state.value.activeTabId) {
                         _state.update {
                             it.copy(
@@ -354,6 +453,7 @@ class BrowserEngineController(
                         }
                     }
                     saveTabState(tabId, view)
+                    scheduleIdleFreeze(2_500L)
                     scope.launch(Dispatchers.IO) {
                         repository.upsertTab(
                             BrowserTabEntity(

@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.network.CornerAnchor
 import com.example.network.GovernorMode
 import com.example.network.GovernorSettings
 import java.time.LocalDate
@@ -31,13 +30,22 @@ class SettingsStore(private val context: Context) {
         val GRACE_BONUS_MB = floatPreferencesKey("grace_bonus_mb")
         val COOLDOWN_MS = longPreferencesKey("cooldown_ms")
         val GOVERNOR_MODE = stringPreferencesKey("governor_mode")
+        val FREEZE_NON_ESSENTIAL = booleanPreferencesKey("freeze_non_essential")
+        val AUTO_FREEZE_AFTER_LOAD = booleanPreferencesKey("auto_freeze_after_load")
+        val LOW_QUALITY_GATE = booleanPreferencesKey("low_quality_gate")
         val BLOCK_MEDIA_STREAMS = booleanPreferencesKey("block_media_streams")
+        val BLOCK_IMAGES = booleanPreferencesKey("block_images")
+        val BLOCK_FONTS = booleanPreferencesKey("block_fonts")
         val BLOCK_TELEMETRY = booleanPreferencesKey("block_telemetry")
         val DEDUPLICATE_POLLING = booleanPreferencesKey("deduplicate_polling")
         val BACKGROUND_HOLD = booleanPreferencesKey("background_hold")
-        val CORNER_ANCHOR = stringPreferencesKey("corner_anchor")
+        val CACHE_STATIC_BUNDLES = booleanPreferencesKey("cache_static_bundles")
+        val SAVE_DATA_HEADERS = booleanPreferencesKey("save_data_headers")
         val DESKTOP_UA = booleanPreferencesKey("desktop_ua")
         val NOTIFY_ON_COMPLETION = booleanPreferencesKey("notify_on_completion")
+        val COMPRESSION_RELAY_URL = stringPreferencesKey("compression_relay_url")
+        val HANDLE_X = floatPreferencesKey("handle_x_fraction")
+        val HANDLE_Y = floatPreferencesKey("handle_y_fraction")
 
         val USAGE_DAY_KEY = stringPreferencesKey("usage_day_key")
         val USAGE_CELLULAR_BYTES = longPreferencesKey("usage_cellular_bytes")
@@ -46,21 +54,28 @@ class SettingsStore(private val context: Context) {
 
     val settingsFlow: Flow<GovernorSettings> = context.dataStore.data.map { prefs ->
         GovernorSettings(
-            dataBudgetMb = prefs[Keys.DATA_BUDGET_MB] ?: 150f,
+            dataBudgetMb = prefs[Keys.DATA_BUDGET_MB] ?: 100f,
             graceBonusMb = prefs[Keys.GRACE_BONUS_MB] ?: 0f,
             cooldownIntervalMs = prefs[Keys.COOLDOWN_MS] ?: 5_000L,
             mode = prefs[Keys.GOVERNOR_MODE]?.let { name ->
                 runCatching { GovernorMode.valueOf(name) }.getOrNull()
             } ?: GovernorMode.ADAPTIVE_CELLULAR,
+            freezeNonEssential = prefs[Keys.FREEZE_NON_ESSENTIAL] ?: true,
+            autoFreezeAfterLoad = prefs[Keys.AUTO_FREEZE_AFTER_LOAD] ?: true,
+            lowQualityGate = prefs[Keys.LOW_QUALITY_GATE] ?: true,
             blockMediaStreams = prefs[Keys.BLOCK_MEDIA_STREAMS] ?: true,
+            blockImages = prefs[Keys.BLOCK_IMAGES] ?: false,
+            blockFonts = prefs[Keys.BLOCK_FONTS] ?: true,
             blockTelemetry = prefs[Keys.BLOCK_TELEMETRY] ?: true,
             deduplicatePolling = prefs[Keys.DEDUPLICATE_POLLING] ?: true,
             backgroundHoldEnabled = prefs[Keys.BACKGROUND_HOLD] ?: true,
-            cornerAnchor = prefs[Keys.CORNER_ANCHOR]?.let { name ->
-                runCatching { CornerAnchor.valueOf(name) }.getOrNull()
-            } ?: CornerAnchor.BOTTOM_RIGHT,
+            cacheStaticBundles = prefs[Keys.CACHE_STATIC_BUNDLES] ?: true,
+            saveDataHeaders = prefs[Keys.SAVE_DATA_HEADERS] ?: true,
             desktopUserAgent = prefs[Keys.DESKTOP_UA] ?: false,
-            notifyOnCompletion = prefs[Keys.NOTIFY_ON_COMPLETION] ?: true
+            notifyOnCompletion = prefs[Keys.NOTIFY_ON_COMPLETION] ?: true,
+            compressionRelayUrl = prefs[Keys.COMPRESSION_RELAY_URL] ?: "",
+            handleXFraction = prefs[Keys.HANDLE_X] ?: 0.94f,
+            handleYFraction = prefs[Keys.HANDLE_Y] ?: 0.78f
         )
     }
 
@@ -84,13 +99,22 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.GRACE_BONUS_MB] = settings.graceBonusMb
             prefs[Keys.COOLDOWN_MS] = settings.cooldownIntervalMs
             prefs[Keys.GOVERNOR_MODE] = settings.mode.name
+            prefs[Keys.FREEZE_NON_ESSENTIAL] = settings.freezeNonEssential
+            prefs[Keys.AUTO_FREEZE_AFTER_LOAD] = settings.autoFreezeAfterLoad
+            prefs[Keys.LOW_QUALITY_GATE] = settings.lowQualityGate
             prefs[Keys.BLOCK_MEDIA_STREAMS] = settings.blockMediaStreams
+            prefs[Keys.BLOCK_IMAGES] = settings.blockImages
+            prefs[Keys.BLOCK_FONTS] = settings.blockFonts
             prefs[Keys.BLOCK_TELEMETRY] = settings.blockTelemetry
             prefs[Keys.DEDUPLICATE_POLLING] = settings.deduplicatePolling
             prefs[Keys.BACKGROUND_HOLD] = settings.backgroundHoldEnabled
-            prefs[Keys.CORNER_ANCHOR] = settings.cornerAnchor.name
+            prefs[Keys.CACHE_STATIC_BUNDLES] = settings.cacheStaticBundles
+            prefs[Keys.SAVE_DATA_HEADERS] = settings.saveDataHeaders
             prefs[Keys.DESKTOP_UA] = settings.desktopUserAgent
             prefs[Keys.NOTIFY_ON_COMPLETION] = settings.notifyOnCompletion
+            prefs[Keys.COMPRESSION_RELAY_URL] = settings.compressionRelayUrl
+            prefs[Keys.HANDLE_X] = settings.handleXFraction
+            prefs[Keys.HANDLE_Y] = settings.handleYFraction
         }
     }
 

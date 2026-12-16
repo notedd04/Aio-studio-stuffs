@@ -5,7 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,8 +19,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -40,14 +38,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.network.CornerAnchor
 import com.example.service.NotificationHelper
 import com.example.service.RunMonitorService
 import com.example.ui.StudioPulseUiState
 import com.example.ui.StudioPulseViewModel
 import com.example.ui.components.AuthPopupDialog
-import com.example.ui.components.CornerPulseHandle
-import com.example.ui.components.StudioPulseEdgeDrawer
+import com.example.ui.components.FloatingPulseOrb
+import com.example.ui.components.StudioPulseSheet
 import com.example.ui.components.ZeroDataCompletionBanner
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianBg
@@ -143,10 +140,10 @@ fun StudioPulseRoot(viewModel: StudioPulseViewModel) {
         }
     }
 
-    BackHandler(enabled = state.isDrawerOpen || state.browser.authPopupWebView != null || state.browser.canGoBack) {
+    BackHandler(enabled = state.isSheetOpen || state.browser.authPopupWebView != null || state.browser.canGoBack) {
         when {
             state.browser.authPopupWebView != null -> viewModel.browserController.closeAuthPopup()
-            state.isDrawerOpen -> viewModel.setDrawerOpen(false)
+            state.isSheetOpen -> viewModel.setSheetOpen(false)
             else -> viewModel.browserController.goBack()
         }
     }
@@ -171,27 +168,22 @@ fun StudioPulseWorkspace(
                 .fillMaxSize()
                 .background(ObsidianBg)
         ) {
-            // Full-bleed Chromium Browser Canvas respecting safe top/bottom system bars
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.safeDrawing)
             ) {
                 val activeTabId = state.browser.activeTabId
-                val activeUrl = state.browser.currentUrl
                 AndroidView(
-                    factory = {
-                        viewModel.browserController.getOrCreateWebView(activeTabId, activeUrl)
+                    factory = { ctx ->
+                        FrameLayout(ctx).also { host ->
+                            viewModel.browserController.attachActiveWebView(host)
+                        }
                     },
-                    update = { containerView ->
-                        val target = viewModel.browserController.getOrCreateWebView(activeTabId, activeUrl)
-                        if (containerView !== target) {
-                            (containerView.parent as? ViewGroup)?.let { parent ->
-                                val idx = parent.indexOfChild(containerView)
-                                parent.removeView(containerView)
-                                (target.parent as? ViewGroup)?.removeView(target)
-                                parent.addView(target, idx)
-                            }
+                    update = { host ->
+                        // Ensure tab switches re-attach cleanly without reloading
+                        if (activeTabId.isNotEmpty()) {
+                            viewModel.browserController.attachActiveWebView(host)
                         }
                     },
                     modifier = Modifier.fillMaxSize()
@@ -206,12 +198,11 @@ fun StudioPulseWorkspace(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .height(2.5.dp)
+                        .height(2.dp)
                         .align(Alignment.TopCenter)
                 )
             }
 
-            // Zero-data locally cached completion alert banner
             ZeroDataCompletionBanner(
                 visible = state.showCompletionBanner,
                 alert = state.latestUnreadAlert,
@@ -219,78 +210,64 @@ fun StudioPulseWorkspace(
                 modifier = Modifier.align(Alignment.TopCenter)
             )
 
-            // Discreet Corner-Mounted Swipeable Pulse Handle
             val cellularMb = state.telemetry.cellularBytesConsumed / (1024f * 1024f)
-            val effectiveCapMb = state.settings.dataBudgetMb + state.settings.graceBonusMb
-            val budgetExceeded = state.networkType.isMetered && cellularMb >= effectiveCapMb
+            val capMb = state.settings.dataBudgetMb + state.settings.graceBonusMb
+            val budgetExceeded = state.networkType.isMetered && cellularMb >= capMb
+            val activeDownloads = state.downloads.count { it.status == "DOWNLOADING" }
 
-            val handleAlignment = when (state.settings.cornerAnchor) {
-                CornerAnchor.BOTTOM_RIGHT -> Alignment.BottomEnd
-                CornerAnchor.BOTTOM_LEFT -> Alignment.BottomStart
-                CornerAnchor.TOP_RIGHT -> Alignment.TopEnd
-            }
-
-            if (!state.isDrawerOpen) {
-                CornerPulseHandle(
-                    anchor = state.settings.cornerAnchor,
+            if (!state.isSheetOpen) {
+                FloatingPulseOrb(
+                    xFraction = state.settings.handleXFraction,
+                    yFraction = state.settings.handleYFraction,
                     networkType = state.networkType,
                     isAiRunning = state.aiRunStatus.isRunning,
-                    queuedCount = state.queuedRequests.size,
+                    frozenCount = state.queuedRequests.size,
+                    activeDownloadCount = activeDownloads,
                     budgetExceeded = budgetExceeded,
-                    cellularMbUsed = cellularMb,
-                    onOpenDrawer = { viewModel.setDrawerOpen(true) },
-                    modifier = Modifier
-                        .align(handleAlignment)
-                        .navigationBarsPadding()
-                        .statusBarsPadding()
-                        .padding(
-                            bottom = if (state.settings.cornerAnchor == CornerAnchor.TOP_RIGHT) 0.dp else 18.dp,
-                            top = if (state.settings.cornerAnchor == CornerAnchor.TOP_RIGHT) 18.dp else 0.dp
-                        )
+                    isPageFrozen = state.isPageFrozen,
+                    onPositionCommitted = viewModel::saveHandlePosition,
+                    onOpenSheet = { viewModel.setSheetOpen(true) },
+                    modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
                 )
             }
 
-            // Sleek Dark Studio Pulse Edge Drawer
-            StudioPulseEdgeDrawer(
+            StudioPulseSheet(
                 state = state,
-                onClose = { viewModel.setDrawerOpen(false) },
-                onSelectSection = viewModel::selectSection,
+                onDismiss = { viewModel.setSheetOpen(false) },
+                onSelectTab = viewModel::selectTab,
+                onSelectToolsSubTab = viewModel::selectToolsSubTab,
                 onBack = { viewModel.browserController.goBack() },
                 onForward = { viewModel.browserController.goForward() },
                 onReload = { viewModel.browserController.reload() },
                 onNavigateUrl = viewModel::openUrl,
                 onCutStreams = viewModel::cutActiveStreams,
+                onToggleFreeze = viewModel::toggleManualFreeze,
                 onBudgetMbChanged = viewModel::setBudgetMb,
                 onCooldownSecChanged = viewModel::setCooldownSeconds,
                 onModeSelected = viewModel::setGovernorMode,
-                onToggleBlockMedia = { enabled ->
-                    viewModel.updateSettings { it.copy(blockMediaStreams = enabled) }
-                },
-                onToggleBlockTelemetry = { enabled ->
-                    viewModel.updateSettings { it.copy(blockTelemetry = enabled) }
-                },
-                onToggleDeduplicate = { enabled ->
-                    viewModel.updateSettings { it.copy(deduplicatePolling = enabled) }
-                },
-                onToggleBackgroundHold = { enabled ->
-                    viewModel.updateSettings { it.copy(backgroundHoldEnabled = enabled) }
-                },
-                onToggleNotifyCompletion = { enabled ->
-                    viewModel.updateSettings { it.copy(notifyOnCompletion = enabled) }
-                },
+                onUpdateSettings = viewModel::updateSettings,
                 onToggleDesktopUa = viewModel::toggleDesktopUa,
-                onCornerAnchorSelected = viewModel::setCornerAnchor,
+                onSetCompressionRelayUrl = viewModel::setCompressionRelayUrl,
+                onTestCompressionRelay = viewModel::testCompressionRelay,
+                onApplyUltraLite = viewModel::applyUltraLitePreset,
+                onApplyBalanced = viewModel::applyBalancedPreset,
                 onGrantGraceBurst = viewModel::grantGraceBurst,
                 onResetCounters = viewModel::resetSessionCounters,
+                onClearCacheKeepAuth = { viewModel.browserController.clearCacheKeepAuth() },
                 onReleaseQueued = viewModel::releaseQueued,
                 onCancelQueued = viewModel::cancelQueued,
                 onReleaseAllQueued = viewModel::releaseAllQueued,
+                onCancelAllQueued = viewModel::cancelAllQueued,
                 onAddDomainRule = viewModel::addDomainRule,
-                onDeleteDomainRule = viewModel::deleteDomainRule,
                 onNewTab = viewModel::createNewTab,
                 onSwitchTab = viewModel::switchTab,
                 onCloseTab = viewModel::closeTab,
-                onClearCacheKeepAuth = { viewModel.browserController.clearCacheKeepAuth() },
+                onEnqueueDownload = viewModel::enqueueDownload,
+                onPauseDownload = viewModel::pauseDownload,
+                onResumeDownload = viewModel::resumeDownload,
+                onDeleteDownload = viewModel::deleteDownload,
+                onFetchCompareSlot = viewModel::fetchIntoCompareSlot,
+                onExportCompareReport = viewModel::exportCompareReport,
                 onClearAlerts = viewModel::clearAlertHistory
             )
 

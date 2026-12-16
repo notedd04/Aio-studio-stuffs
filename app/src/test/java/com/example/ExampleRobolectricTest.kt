@@ -4,13 +4,10 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
-import com.example.network.CornerAnchor
-import com.example.network.GovernorSettings
 import com.example.network.NetworkType
-import com.example.ui.components.CornerPulseHandle
+import com.example.ui.components.FloatingPulseOrb
 import com.example.ui.theme.StudioPulseTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -34,25 +31,27 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun cornerPulseHandleShowsLiveStateAndOpensOnTap() {
+    fun floatingPulseOrbIsDisplayedAndOpensSheetOnTap() {
         var opened = false
         composeRule.setContent {
             StudioPulseTheme {
-                CornerPulseHandle(
-                    anchor = CornerAnchor.BOTTOM_RIGHT,
+                FloatingPulseOrb(
+                    xFraction = 1f,
+                    yFraction = 0.8f,
                     networkType = NetworkType.CELLULAR_METERED,
                     isAiRunning = true,
-                    queuedCount = 0,
+                    frozenCount = 2,
+                    activeDownloadCount = 1,
                     budgetExceeded = false,
-                    cellularMbUsed = 12.4f,
-                    onOpenDrawer = { opened = true }
+                    isPageFrozen = true,
+                    onPositionCommitted = { _, _ -> },
+                    onOpenSheet = { opened = true }
                 )
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("corner_pulse_handle").assertIsDisplayed()
-        composeRule.onNodeWithText("RUN").assertIsDisplayed()
-        composeRule.onNodeWithTag("corner_pulse_handle").performClick()
+        composeRule.onNodeWithTag("floating_pulse_orb").assertIsDisplayed()
+        composeRule.onNodeWithTag("floating_pulse_orb").performClick()
         assertEquals(true, opened)
     }
 }

@@ -36,7 +36,21 @@ data class RunAlertEntity(
 @Entity(tableName = "domain_rules")
 data class DomainRuleEntity(
     @PrimaryKey val hostPattern: String,
-    val policy: String, // "BLOCK" | "ALLOW" | "COOLDOWN"
+    val policy: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "downloads")
+data class DownloadItemEntity(
+    @PrimaryKey val id: String,
+    val url: String,
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long,
+    val downloadedBytes: Long,
+    val status: String, // "QUEUED" | "HELD_DATA" | "DOWNLOADING" | "PAUSED" | "COMPLETED" | "FAILED"
+    val localUri: String = "",
+    val errorNote: String = "",
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -88,15 +102,39 @@ interface DomainRuleDao {
     suspend fun deleteRule(hostPattern: String)
 }
 
+@Dao
+interface DownloadDao {
+    @Query("SELECT * FROM downloads ORDER BY createdAtMs DESC")
+    fun observeDownloads(): Flow<List<DownloadItemEntity>>
+
+    @Query("SELECT * FROM downloads WHERE url = :url LIMIT 1")
+    suspend fun findByUrl(url: String): DownloadItemEntity?
+
+    @Query("SELECT * FROM downloads WHERE id = :id LIMIT 1")
+    suspend fun findById(id: String): DownloadItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: DownloadItemEntity)
+
+    @Query("DELETE FROM downloads WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
-    entities = [BrowserTabEntity::class, RunAlertEntity::class, DomainRuleEntity::class],
-    version = 1,
+    entities = [
+        BrowserTabEntity::class,
+        RunAlertEntity::class,
+        DomainRuleEntity::class,
+        DownloadItemEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class StudioPulseDatabase : RoomDatabase() {
     abstract fun tabDao(): BrowserTabDao
     abstract fun alertDao(): RunAlertDao
     abstract fun ruleDao(): DomainRuleDao
+    abstract fun downloadDao(): DownloadDao
 
     companion object {
         fun build(context: Context): StudioPulseDatabase {
@@ -104,7 +142,7 @@ abstract class StudioPulseDatabase : RoomDatabase() {
                 context.applicationContext,
                 StudioPulseDatabase::class.java,
                 "studio_pulse.db"
-            ).build()
+            ).fallbackToDestructiveMigration().build()
         }
     }
 }
@@ -114,20 +152,15 @@ class StudioPulseRepository(private val db: StudioPulseDatabase) {
     val alerts: Flow<List<RunAlertEntity>> = db.alertDao().observeAlerts()
     val latestUnreadAlert: Flow<RunAlertEntity?> = db.alertDao().observeLatestUnread()
     val domainRules: Flow<List<DomainRuleEntity>> = db.ruleDao().observeRules()
+    val downloads: Flow<List<DownloadItemEntity>> = db.downloadDao().observeDownloads()
 
     suspend fun getTabsOnce(): List<BrowserTabEntity> = db.tabDao().getTabsOnce()
 
-    suspend fun upsertTab(tab: BrowserTabEntity) {
-        db.tabDao().upsertTab(tab)
-    }
+    suspend fun upsertTab(tab: BrowserTabEntity) = db.tabDao().upsertTab(tab)
 
-    suspend fun setActiveTab(tabId: String) {
-        db.tabDao().setActiveTab(tabId)
-    }
+    suspend fun setActiveTab(tabId: String) = db.tabDao().setActiveTab(tabId)
 
-    suspend fun deleteTab(tabId: String) {
-        db.tabDao().deleteTab(tabId)
-    }
+    suspend fun deleteTab(tabId: String) = db.tabDao().deleteTab(tabId)
 
     suspend fun recordCompletionAlert(
         title: String,
@@ -159,4 +192,12 @@ class StudioPulseRepository(private val db: StudioPulseDatabase) {
     suspend fun deleteDomainRule(hostPattern: String) {
         db.ruleDao().deleteRule(hostPattern)
     }
+
+    suspend fun findDownloadByUrl(url: String): DownloadItemEntity? = db.downloadDao().findByUrl(url)
+
+    suspend fun findDownloadById(id: String): DownloadItemEntity? = db.downloadDao().findById(id)
+
+    suspend fun upsertDownload(item: DownloadItemEntity) = db.downloadDao().upsert(item)
+
+    suspend fun deleteDownload(id: String) = db.downloadDao().deleteById(id)
 }

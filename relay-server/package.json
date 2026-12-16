@@ -1,0 +1,12 @@
+{
+  "name": "studiopulse-compression-relay",
+  "version": "1.0.0",
+  "description": "Lightweight asset-stripping & gzip/brotli compression relay for StudioPulse (GitHub Codespaces / Cloud Run / Node 18+).",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
