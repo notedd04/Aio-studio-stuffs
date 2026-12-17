@@ -1,7 +1,6 @@
 package com.example.service
 
 import android.Manifest
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -17,25 +16,15 @@ import com.example.R
 
 object NotificationHelper {
 
-    const val CHANNEL_MONITOR = "studio_pulse_monitor"
-    const val CHANNEL_COMPLETE = "studio_pulse_complete"
+    const val CHANNEL_COMPLETE = "halo_completion_alerts"
     const val MONITOR_NOTIF_ID = 1001
     const val COMPLETE_NOTIF_ID = 1002
-    const val ACTION_STOP_MONITOR = "com.example.ACTION_STOP_MONITOR"
+    const val IDLE_TIMEOUT_NOTIF_ID = 1003
     const val EXTRA_FROM_COMPLETION_NOTIF = "extra_from_completion_notif"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-            val monitorChannel = NotificationChannel(
-                CHANNEL_MONITOR,
-                context.getString(R.string.notif_channel_monitor_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = context.getString(R.string.notif_channel_monitor_desc)
-                setShowBadge(false)
-            }
 
             val completeChannel = NotificationChannel(
                 CHANNEL_COMPLETE,
@@ -45,92 +34,102 @@ object NotificationHelper {
                 description = context.getString(R.string.notif_channel_complete_desc)
                 enableVibration(true)
             }
-
-            manager.createNotificationChannel(monitorChannel)
             manager.createNotificationChannel(completeChannel)
         }
     }
 
-    fun buildMonitorNotification(context: Context, promptPreview: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            context,
-            0,
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = PendingIntent.getService(
-            context,
-            1,
-            Intent(context, RunMonitorService::class.java).apply {
-                action = ACTION_STOP_MONITOR
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val subtitle = if (promptPreview.isNotBlank()) {
-            "Guarding data while running: ${promptPreview.take(48)}"
-        } else {
-            "Monitoring active AI Studio run • Background fetches held"
+    fun clearStaleTrayNotifications(context: Context) {
+        runCatching {
+            val mgr = NotificationManagerCompat.from(context)
+            mgr.cancel(MONITOR_NOTIF_ID)
         }
-
-        return NotificationCompat.Builder(context, CHANNEL_MONITOR)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("AI Studio Running (Data Guard Active)")
-            .setContentText(subtitle)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "Stop Monitor", stopIntent)
-            .build()
     }
 
     fun showCompletionNotification(
         context: Context,
         summaryText: String,
-        durationMs: Long
+        durationMs: Long,
+        sourceTitle: String = "AI Response Ready"
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
+        if (!hasNotificationPermission(context)) return
+        ensureChannels(context)
+        clearStaleTrayNotifications(context)
+
+        val openIntent = createOpenAppIntent(context, requestCode = 2)
+        val durationLabel = if (durationMs > 0L) {
+            String.format(" • %.1fs", durationMs / 1000.0)
+        } else {
+            ""
+        }
+        val body = summaryText.ifBlank {
+            "Finished generating while you were away. Tap to open HALO."
         }
 
-        ensureChannels(context)
+        val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("$sourceTitle$durationLabel")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setContentIntent(openIntent)
+            .build()
 
-        val openIntent = PendingIntent.getActivity(
+        runCatching {
+            NotificationManagerCompat.from(context).notify(COMPLETE_NOTIF_ID, notification)
+        }
+    }
+
+    fun showIdleTimeoutNotification(
+        context: Context,
+        promptPreview: String,
+        elapsedMs: Long
+    ) {
+        if (!hasNotificationPermission(context)) return
+        ensureChannels(context)
+        clearStaleTrayNotifications(context)
+
+        val openIntent = createOpenAppIntent(context, requestCode = 3)
+        val minutes = (elapsedMs / 60_000L).coerceAtLeast(1L)
+        val body = if (promptPreview.isNotBlank()) {
+            "Active run stayed open for ${minutes}m without finishing: \"${promptPreview.take(80)}\". Background guard paused fetches to protect data."
+        } else {
+            "Active AI run exceeded ${minutes}m idle timeout. Tap to resume or check status."
+        }
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("HALO Run Idle Timeout")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(IDLE_TIMEOUT_NOTIF_ID, notification)
+        }
+    }
+
+    private fun createOpenAppIntent(context: Context, requestCode: Int): PendingIntent {
+        return PendingIntent.getActivity(
             context,
-            2,
+            requestCode,
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_FROM_COMPLETION_NOTIF, true)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    }
 
-        val seconds = (durationMs / 1000.0)
-        val durationLabel = if (durationMs > 0L) String.format(" in %.1fs", seconds) else ""
-        val body = summaryText.ifBlank {
-            "Your Google AI Studio response is ready. Tap to view offline-cached status."
-        }
-
-        val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("AI Studio Complete$durationLabel")
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(openIntent)
-            .build()
-
-        runCatching {
-            NotificationManagerCompat.from(context)
-                .notify(COMPLETE_NOTIF_ID, notification)
-        }
+    private fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }

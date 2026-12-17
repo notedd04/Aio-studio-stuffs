@@ -1,5 +1,7 @@
 package com.example.network
 
+import android.net.TrafficStats
+import android.os.Process
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -15,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -23,7 +26,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -50,6 +52,9 @@ class NetworkGovernor(
     val queuedRequests: StateFlow<List<QueuedRequestItem>> = scheduler.queuedItems
     val isPageFrozen: StateFlow<Boolean> = scheduler.isPageFrozen
 
+    private val _isStillwaterActive = MutableStateFlow(false)
+    val isStillwaterActive: StateFlow<Boolean> = _isStillwaterActive.asStateFlow()
+
     private val _telemetry = MutableStateFlow(TelemetrySnapshot())
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
 
@@ -68,7 +73,11 @@ class NetworkGovernor(
     private val sessionBytes = AtomicLong(0L)
     private val cellularBytes = AtomicLong(0L)
     private val savedBytes = AtomicLong(0L)
+    private val videoSavedBytes = AtomicLong(0L)
+    private val imageSavedBytes = AtomicLong(0L)
+    private val trackerSavedBytes = AtomicLong(0L)
     private val cacheSavedBytes = AtomicLong(0L)
+    private val hushPulseSeq = AtomicInteger(0)
     private val blockedCounter = AtomicInteger(0)
     private val cacheHitCounter = AtomicInteger(0)
     private val dedupeCounter = AtomicInteger(0)
@@ -76,11 +85,51 @@ class NetworkGovernor(
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val domainRules = ConcurrentHashMap<String, String>()
 
+    private var lastUidTotalBytes: Long = readUidBytesSafe()
+
     init {
         scope.launch {
             scheduler.queuedItems.collect {
                 syncTelemetry()
             }
+        }
+        // Calibrate real OS socket bytes via UID TrafficStats without double-counting WebView + JS callbacks
+        scope.launch {
+            while (true) {
+                delay(2_000L)
+                sampleUidTrafficStats()
+            }
+        }
+    }
+
+    private fun readUidBytesSafe(): Long {
+        return runCatching {
+            val uid = Process.myUid()
+            val rx = TrafficStats.getUidRxBytes(uid)
+            val tx = TrafficStats.getUidTxBytes(uid)
+            if (rx == TrafficStats.UNSUPPORTED.toLong() || tx == TrafficStats.UNSUPPORTED.toLong()) {
+                -1L
+            } else {
+                (rx + tx).coerceAtLeast(0L)
+            }
+        }.getOrDefault(-1L)
+    }
+
+    private fun sampleUidTrafficStats() {
+        val currentTotal = readUidBytesSafe()
+        if (currentTotal < 0L) return
+        if (lastUidTotalBytes < 0L) {
+            lastUidTotalBytes = currentTotal
+            return
+        }
+        val delta = (currentTotal - lastUidTotalBytes).coerceAtLeast(0L)
+        lastUidTotalBytes = currentTotal
+        if (delta > 0L) {
+            sessionBytes.addAndGet(delta)
+            if (networkType.value.isMetered) {
+                cellularBytes.addAndGet(delta)
+            }
+            syncTelemetry()
         }
     }
 
@@ -105,6 +154,11 @@ class NetworkGovernor(
 
     fun setPageFrozen(frozen: Boolean) {
         scheduler.setPageFrozen(frozen)
+        if (!frozen) _isStillwaterActive.value = false
+    }
+
+    fun setStillwaterHoldActive(active: Boolean) {
+        _isStillwaterActive.value = active
     }
 
     fun beginFastBoot(durationMs: Long = 3_500L) {
@@ -127,11 +181,8 @@ class NetworkGovernor(
         }
 
     fun releaseQueuedRequest(id: String) = scheduler.releaseRequest(id)
-
     fun cancelQueuedRequest(id: String) = scheduler.cancelRequest(id)
-
     fun releaseAllQueued() = scheduler.releaseAllQueued()
-
     fun cancelAllQueued() = scheduler.cancelAllQueued()
 
     fun grantGraceBurst(bonusMb: Float = 25f) {
@@ -146,6 +197,9 @@ class NetworkGovernor(
         sessionBytes.set(0L)
         cellularBytes.set(0L)
         savedBytes.set(0L)
+        videoSavedBytes.set(0L)
+        imageSavedBytes.set(0L)
+        trackerSavedBytes.set(0L)
         cacheSavedBytes.set(0L)
         blockedCounter.set(0)
         cacheHitCounter.set(0)
@@ -162,19 +216,26 @@ class NetworkGovernor(
         activeCalls.clear()
         scheduler.cancelAllQueued()
         _cutStreamSignal.tryEmit(Unit)
-        if (count > 0) {
-            recordEvent(
-                TrafficEvent(
-                    id = UUID.randomUUID().toString(),
-                    url = "active-streams://cut-all",
-                    host = "StudioPulse Guard",
-                    method = "ABORT",
-                    category = TrafficCategory.MEDIA_STREAM,
-                    action = RequestAction.BLOCKED_STREAM,
-                    bytesSavedEstimate = count * 1_200_000L
-                )
+        recordHushCut("manual_cut", count.coerceAtLeast(1) * 1_200_000L)
+    }
+
+    fun recordHushCut(kind: String, bytesOverride: Long = 350_000L) {
+        val delta = bytesOverride.coerceAtLeast(50_000L)
+        savedBytes.addAndGet(delta)
+        videoSavedBytes.addAndGet(delta)
+        blockedCounter.incrementAndGet()
+        hushPulseSeq.incrementAndGet()
+        recordEvent(
+            TrafficEvent(
+                id = UUID.randomUUID().toString(),
+                url = "hush://$kind",
+                host = "Hush Engine",
+                method = "CUT",
+                category = TrafficCategory.MEDIA_STREAM,
+                action = RequestAction.BLOCKED_STREAM,
+                bytesSavedEstimate = delta
             )
-        }
+        )
         syncTelemetry()
     }
 
@@ -207,11 +268,19 @@ class NetworkGovernor(
         _aiRunStatus.update { it.copy(activeStreamCount = count.coerceAtLeast(0)) }
     }
 
-    fun recordExternalBytesConsumed(url: String, method: String, bytes: Long, category: TrafficCategory = TrafficCategory.GENERAL) {
+    fun recordExternalBytesConsumed(
+        url: String,
+        method: String,
+        bytes: Long,
+        category: TrafficCategory = TrafficCategory.GENERAL
+    ) {
         if (bytes <= 0L) return
-        sessionBytes.addAndGet(bytes)
-        if (networkType.value.isMetered) {
-            cellularBytes.addAndGet(bytes)
+        // If TrafficStats UID metering is unavailable (e.g. JVM unit tests), accumulate explicitly
+        if (lastUidTotalBytes < 0L) {
+            sessionBytes.addAndGet(bytes)
+            if (networkType.value.isMetered) {
+                cellularBytes.addAndGet(bytes)
+            }
         }
         recordEvent(
             TrafficEvent(
@@ -247,7 +316,7 @@ class NetworkGovernor(
         if (ruleOverride == "BLOCK") {
             val reject = GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Blocked by rule ($host)",
+                reason = "Blocked by Room rule ($host)",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
             recordRejection(url, method, category, reject)
@@ -287,7 +356,18 @@ class NetworkGovernor(
     fun reportJsTransferBytes(url: String, method: String, bytes: Long) {
         if (bytes <= 0L) return
         val category = TrafficClassifier.classify(url, method)
-        recordExternalBytesConsumed(url, method, bytes, category)
+        // Log per-host feed metadata without double-adding bytes when OS TrafficStats is active
+        recordEvent(
+            TrafficEvent(
+                id = UUID.randomUUID().toString(),
+                url = url,
+                host = TrafficClassifier.extractHost(url),
+                method = method,
+                category = category,
+                action = RequestAction.ALLOWED,
+                bytesTransferred = bytes
+            )
+        )
     }
 
     fun interceptWebRequest(request: WebResourceRequest): WebResourceResponse? {
@@ -300,6 +380,7 @@ class NetworkGovernor(
         }
 
         val acceptHeader = request.requestHeaders["Accept"]
+        val hasRangeHeader = request.requestHeaders.keys.any { it.equals("Range", ignoreCase = true) }
         val category = TrafficClassifier.classify(url, method, acceptHeader)
 
         if (category == TrafficCategory.AUTH_CORE && request.isForMainFrame) {
@@ -314,14 +395,14 @@ class NetworkGovernor(
         if (ruleOverride == "BLOCK") {
             val reject = GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Blocked by domain rule ($host)",
+                reason = "Blocked by Room rule ($host)",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
             recordRejection(url, method, category, reject)
-            return buildBlockedResponse(RequestAction.BLOCKED_STREAM)
+            return buildBlockedResponse(RequestAction.BLOCKED_STREAM, category)
         }
 
-        // 0-byte local disk cache hit for JS/CSS/WASM bundles
+        // 0-byte local disk cache hit for hashed/immutable JS/CSS/WASM bundles
         if (currentSettings.cacheStaticBundles &&
             assetCache != null &&
             ruleOverride != "BYPASS_CACHE" &&
@@ -352,7 +433,7 @@ class NetworkGovernor(
                     200,
                     "OK",
                     mapOf(
-                        "X-StudioPulse-Cache" to "HIT",
+                        "X-Halo-Cache" to "HIT",
                         "Access-Control-Allow-Origin" to "*"
                     ),
                     ByteArrayInputStream(cached.bytes)
@@ -360,19 +441,19 @@ class NetworkGovernor(
             }
         }
 
+        // Zero-block synchronous gate (prevents Chromium IO thread deadlocks!)
         val gateDecision = if (ruleOverride == "ALLOW") {
             GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
         } else {
-            runBlocking {
-                scheduler.evaluate(
-                    url = url,
-                    method = method,
-                    category = category,
-                    settings = currentSettings,
-                    networkType = currentNet,
-                    cellularBytesUsed = cellularBytes.get()
-                )
-            }
+            scheduler.evaluateStaticFast(
+                url = url,
+                method = method,
+                category = category,
+                settings = currentSettings,
+                networkType = currentNet,
+                cellularBytesUsed = cellularBytes.get(),
+                hasRangeHeader = hasRangeHeader
+            )
         }
 
         if (gateDecision is GateDecision.Reject) {
@@ -381,7 +462,6 @@ class NetworkGovernor(
         }
 
         val actionUsed = (gateDecision as GateDecision.Proceed).action
-
         if (currentSettings.mode == GovernorMode.MONITOR_ONLY) {
             return null
         }
@@ -393,9 +473,13 @@ class NetworkGovernor(
         val imageRewritten = strictActive && currentSettings.lowQualityGate &&
             category == TrafficCategory.IMAGE && LowQualityGate.rewriteImageUrl(url) != url
 
-        // Let Chromium handle ALL HTML, JS, CSS, WASM, cookies, CORS, and HTTP/2/Brotli natively!
-        // Only proxy via OkHttp for explicit CDN thumbnail downscaling or user-configured Compression Relay.
-        val needsOkHttpProxy = imageRewritten ||
+        val isStaticCacheWrite = currentSettings.cacheStaticBundles &&
+            assetCache != null &&
+            !request.isForMainFrame &&
+            assetCache.isCacheableCandidate(url, method) &&
+            isHashedStaticBundle(url)
+
+        val needsOkHttpProxy = imageRewritten || isStaticCacheWrite ||
             (relayConfigured && (request.isForMainFrame || category == TrafficCategory.IMAGE) && category != TrafficCategory.AUTH_CORE)
 
         if (!needsOkHttpProxy) {
@@ -403,6 +487,17 @@ class NetworkGovernor(
         }
 
         return executeMeteredOkHttp(request, url, method, category, actionUsed, currentSettings, currentNet)
+    }
+
+    private fun isHashedStaticBundle(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains(".min.") ||
+            lower.contains("chunk") ||
+            lower.contains("bundle") ||
+            lower.contains("immutable") ||
+            lower.contains("_next/static") ||
+            lower.contains("/static/js/") ||
+            lower.contains("/static/css/")
     }
 
     private fun executeMeteredOkHttp(
@@ -418,7 +513,6 @@ class NetworkGovernor(
         val strictActive = currentSettings.mode == GovernorMode.STRICT_ALL ||
             (currentSettings.mode == GovernorMode.ADAPTIVE_CELLULAR && currentNet.isMetered)
 
-        // Low-Quality Gate: downscale supported CDN image URLs before hitting network
         var targetUrl = url
         var wasDownscaled = false
         if (strictActive && currentSettings.lowQualityGate && category == TrafficCategory.IMAGE) {
@@ -429,7 +523,6 @@ class NetworkGovernor(
             }
         }
 
-        // Optional user-configured compression relay for main-frame HTML pages & images
         val relayBase = currentSettings.compressionRelayUrl.trim().trimEnd('/')
         val useRelay = relayBase.startsWith("https://") &&
             !url.startsWith(relayBase) &&
@@ -467,7 +560,6 @@ class NetworkGovernor(
         return try {
             val response: Response = call.execute()
 
-            // Let Chromium handle redirects, 304s, relay errors, or auth challenges natively
             if (response.code !in 200..299) {
                 response.close()
                 activeCalls.remove(callId)
@@ -475,7 +567,6 @@ class NetworkGovernor(
                 return null
             }
 
-            // If OkHttp silently followed a redirect across hosts on main frame, let Chromium navigate natively
             val originalHost = TrafficClassifier.extractHost(url)
             val finalHost = response.request.url.host
             if (webRequest.isForMainFrame && !useRelay && !originalHost.equals(finalHost, ignoreCase = true)) {
@@ -493,7 +584,6 @@ class NetworkGovernor(
             val mimeType = contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
             val charset = parseCharset(contentType) ?: "UTF-8"
             val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-
             val refinedCategory = TrafficClassifier.classify(url, method, mimeHint = mimeType)
 
             val shouldBlockByMime = when {
@@ -508,29 +598,11 @@ class NetworkGovernor(
                 activeCalls.remove(callId)
                 val reject = GateDecision.Reject(
                     action = RequestAction.BLOCKED_STREAM,
-                    reason = "MIME $mimeType blocked before download",
+                    reason = "MIME $mimeType cut by Hush",
                     estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(refinedCategory, contentLength)
                 )
                 recordRejection(url, method, refinedCategory, reject)
                 return buildBlockedResponse(RequestAction.BLOCKED_STREAM, refinedCategory)
-            }
-
-            if (currentNet.isMetered &&
-                currentSettings.mode != GovernorMode.MONITOR_ONLY &&
-                refinedCategory != TrafficCategory.AUTH_CORE &&
-                refinedCategory != TrafficCategory.AI_GENERATION &&
-                contentLength > 0L &&
-                (cellularBytes.get() + contentLength) > currentSettings.effectiveBudgetBytes
-            ) {
-                response.close()
-                activeCalls.remove(callId)
-                val reject = GateDecision.Reject(
-                    action = RequestAction.BLOCKED_BUDGET,
-                    reason = "Asset (${contentLength / 1024} KB) exceeds data budget",
-                    estimatedSavedBytes = contentLength
-                )
-                recordRejection(url, method, refinedCategory, reject)
-                return buildBlockedResponse(RequestAction.BLOCKED_BUDGET, refinedCategory)
             }
 
             val body = response.body
@@ -551,7 +623,6 @@ class NetworkGovernor(
                 }
             }
 
-            // Re-compress large raster images on-device when Low-Quality Gate is active
             if (strictActive && currentSettings.lowQualityGate &&
                 refinedCategory == TrafficCategory.IMAGE &&
                 contentLength in 24_577L..4_194_304L
@@ -564,9 +635,10 @@ class NetworkGovernor(
                 val finalMime = compressed?.second ?: mimeType
                 val savedDelta = (rawBytes.size - finalBytes.size).coerceAtLeast(0).toLong() +
                     if (wasDownscaled) 120_000L else 0L
-                sessionBytes.addAndGet(rawBytes.size.toLong())
-                if (currentNet.isMetered) cellularBytes.addAndGet(rawBytes.size.toLong())
-                if (savedDelta > 0L) savedBytes.addAndGet(savedDelta)
+                if (savedDelta > 0L) {
+                    savedBytes.addAndGet(savedDelta)
+                    imageSavedBytes.addAndGet(savedDelta)
+                }
                 recordEvent(
                     TrafficEvent(
                         id = callId,
@@ -590,43 +662,6 @@ class NetworkGovernor(
                 )
             }
 
-            // Strip heavy preload/video/srcset tags out of main-frame HTML when Low-Quality Gate is active
-            if (strictActive && currentSettings.lowQualityGate &&
-                webRequest.isForMainFrame &&
-                mimeType.contains("text/html", ignoreCase = true)
-            ) {
-                val rawHtml = body.string()
-                response.close()
-                activeCalls.remove(callId)
-                val strippedHtml = LowQualityGate.stripHtmlBloat(rawHtml)
-                val strippedBytes = strippedHtml.toByteArray(Charsets.UTF_8)
-                val savedDelta = (rawHtml.toByteArray().size - strippedBytes.size).coerceAtLeast(0).toLong()
-                sessionBytes.addAndGet(strippedBytes.size.toLong())
-                if (currentNet.isMetered) cellularBytes.addAndGet(strippedBytes.size.toLong())
-                if (savedDelta > 0L) savedBytes.addAndGet(savedDelta)
-                recordEvent(
-                    TrafficEvent(
-                        id = callId,
-                        url = url,
-                        host = TrafficClassifier.extractHost(url),
-                        method = method,
-                        category = refinedCategory,
-                        action = if (useRelay || savedDelta > 0L) RequestAction.DOWNSCALED else actionUsed,
-                        bytesTransferred = strippedBytes.size.toLong(),
-                        bytesSavedEstimate = savedDelta
-                    )
-                )
-                syncTelemetry()
-                return WebResourceResponse(
-                    mimeType,
-                    charset,
-                    200,
-                    "OK",
-                    responseHeaders,
-                    ByteArrayInputStream(strippedBytes)
-                )
-            }
-
             val cache = assetCache
             val shouldCacheBundle = currentSettings.cacheStaticBundles &&
                 cache != null &&
@@ -639,9 +674,9 @@ class NetworkGovernor(
                 delegate = body.byteStream(),
                 captureForCache = shouldCacheBundle,
                 onChunk = { delta ->
-                    sessionBytes.addAndGet(delta)
-                    if (currentNet.isMetered) {
-                        cellularBytes.addAndGet(delta)
+                    if (lastUidTotalBytes < 0L) {
+                        sessionBytes.addAndGet(delta)
+                        if (currentNet.isMetered) cellularBytes.addAndGet(delta)
                     }
                 },
                 onClose = { totalRead, capturedBytes ->
@@ -652,6 +687,7 @@ class NetworkGovernor(
                     }
                     if (wasDownscaled) {
                         savedBytes.addAndGet(120_000L)
+                        imageSavedBytes.addAndGet(120_000L)
                     }
                     recordEvent(
                         TrafficEvent(
@@ -688,14 +724,13 @@ class NetworkGovernor(
         action: RequestAction,
         category: TrafficCategory = TrafficCategory.GENERAL
     ): WebResourceResponse {
-        // Return harmless 0-network stubs for images & telemetry so websites don't retry/reload!
         if (category == TrafficCategory.IMAGE) {
             return WebResourceResponse(
                 "image/gif",
                 "binary",
                 200,
                 "OK",
-                mapOf("X-StudioPulse-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
+                mapOf("X-Halo-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
                 ByteArrayInputStream(TRANSPARENT_GIF_1X1)
             )
         }
@@ -705,7 +740,7 @@ class NetworkGovernor(
                 "UTF-8",
                 200,
                 "OK",
-                mapOf("X-StudioPulse-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
+                mapOf("X-Halo-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
                 ByteArrayInputStream("{}".toByteArray())
             )
         }
@@ -716,7 +751,7 @@ class NetworkGovernor(
             "UTF-8",
             code,
             reason,
-            mapOf("X-StudioPulse-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
+            mapOf("X-Halo-Guard" to action.name, "Access-Control-Allow-Origin" to "*"),
             ByteArrayInputStream(ByteArray(0))
         )
     }
@@ -737,7 +772,19 @@ class NetworkGovernor(
         category: TrafficCategory,
         reject: GateDecision.Reject
     ) {
-        savedBytes.addAndGet(reject.estimatedSavedBytes)
+        val est = reject.estimatedSavedBytes
+        savedBytes.addAndGet(est)
+        when (category) {
+            TrafficCategory.MEDIA_STREAM -> {
+                videoSavedBytes.addAndGet(est)
+                hushPulseSeq.incrementAndGet()
+            }
+            TrafficCategory.IMAGE -> imageSavedBytes.addAndGet(est)
+            TrafficCategory.TELEMETRY, TrafficCategory.FONT, TrafficCategory.POLLING -> {
+                trackerSavedBytes.addAndGet(est)
+            }
+            else -> trackerSavedBytes.addAndGet(est)
+        }
         if (reject.action == RequestAction.DEDUPLICATED) {
             dedupeCounter.incrementAndGet()
         } else {
@@ -751,7 +798,7 @@ class NetworkGovernor(
                 method = method,
                 category = category,
                 action = reject.action,
-                bytesSavedEstimate = reject.estimatedSavedBytes
+                bytesSavedEstimate = est
             )
         )
         syncTelemetry()
@@ -769,7 +816,11 @@ class NetworkGovernor(
             sessionBytesConsumed = sessionBytes.get(),
             cellularBytesConsumed = cellularBytes.get(),
             estimatedBytesSaved = savedBytes.get(),
+            videoBytesSaved = videoSavedBytes.get(),
+            imageBytesSaved = imageSavedBytes.get(),
+            trackerBytesSaved = trackerSavedBytes.get(),
             cacheBytesSaved = cacheSavedBytes.get(),
+            hushCutPulseSeq = hushPulseSeq.get(),
             blockedCount = blockedCounter.get(),
             frozenCount = scheduler.queuedItems.value.size,
             cacheHitCount = cacheHitCounter.get(),

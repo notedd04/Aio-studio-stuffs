@@ -32,9 +32,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 enum class SheetTab(val label: String) {
-    EXPLORE("Explore"),
-    SHIELD("Shield"),
-    QUEUE("Queue"),
+    EXPLORE("Orb"),
+    SHIELD("Ledger"),
+    QUEUE("Feed"),
     TOOLS("Tools")
 }
 
@@ -52,7 +52,7 @@ data class QuickSite(
 
 val CuratedQuickSites = listOf(
     QuickSite("AI Studio", "https://aistudio.google.com/", "AI"),
-    QuickSite("YouTube", "https://m.youtube.com/", "Lite"),
+    QuickSite("YouTube", "https://m.youtube.com/", "Hush"),
     QuickSite("Spotify", "https://open.spotify.com/", "Lite"),
     QuickSite("GitHub", "https://github.com/", "Code"),
     QuickSite("ChatGPT", "https://chatgpt.com/", "AI"),
@@ -89,6 +89,7 @@ data class StudioPulseUiState(
     val toolsSubTab: ToolsSubTab = ToolsSubTab.DOWNLOADS,
     val showCompletionBanner: Boolean = false,
     val isPageFrozen: Boolean = false,
+    val isStillwaterActive: Boolean = false,
     val relayTestStatus: String? = null
 )
 
@@ -163,9 +164,10 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         isSheetOpen,
         showCompletionBanner,
         governor.isPageFrozen,
+        governor.isStillwaterActive,
         relayTestStatus
-    ) { sheetOpen, banner, pageFrozen, relayStatus ->
-        UiControlsSlice(sheetOpen, banner, pageFrozen, relayStatus)
+    ) { sheetOpen, banner, pageFrozen, stillwaterActive, relayStatus ->
+        UiControlsSlice(sheetOpen, banner, pageFrozen, stillwaterActive, relayStatus)
     }
 
     val uiState: StateFlow<StudioPulseUiState> = combine(
@@ -193,6 +195,7 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
             toolsSubTab = extra.subTab,
             showCompletionBanner = controls.banner || (brDb.latestUnread != null && !brDb.aiStatus.isRunning),
             isPageFrozen = controls.pageFrozen,
+            isStillwaterActive = controls.stillwaterActive,
             relayTestStatus = controls.relayStatus
         )
     }.stateIn(
@@ -248,6 +251,15 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun switchRelativeTab(delta: Int) {
+        val currentTabs = uiState.value.tabs
+        if (currentTabs.size <= 1) return
+        val curIndex = currentTabs.indexOfFirst { it.id == uiState.value.browser.activeTabId }
+        if (curIndex < 0) return
+        val nextIndex = ((curIndex + delta) % currentTabs.size + currentTabs.size) % currentTabs.size
+        browserController.switchToTab(currentTabs[nextIndex])
+    }
+
     fun updateSettings(transform: (GovernorSettings) -> GovernorSettings) {
         val updated = transform(governor.settings.value)
         governor.updateSettings(updated)
@@ -266,7 +278,7 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun setCooldownSeconds(seconds: Float) {
-        val ms = (seconds.coerceIn(0f, 30f) * 1000f).toLong()
+        val ms = (seconds.coerceIn(0f, 8f) * 1000f).toLong()
         updateSettings { it.copy(cooldownIntervalMs = ms) }
     }
 
@@ -354,13 +366,9 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun cutActiveStreams() = governor.abortAllActiveStreams()
-
     fun releaseQueued(id: String) = governor.releaseQueuedRequest(id)
-
     fun cancelQueued(id: String) = governor.cancelQueuedRequest(id)
-
     fun releaseAllQueued() = governor.releaseAllQueued()
-
     fun cancelAllQueued() = governor.cancelAllQueued()
 
     fun resetSessionCounters() {
@@ -426,18 +434,14 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    // --- Built-in Metered Downloader Actions ---
     fun enqueueDownload(url: String) {
         downloadManager.enqueueDownload(url.trim())
     }
 
     fun resumeDownload(id: String) = downloadManager.resumeDownload(id)
-
     fun pauseDownload(id: String) = downloadManager.pauseDownload(id)
-
     fun deleteDownload(id: String) = downloadManager.deleteDownload(id)
 
-    // --- Spotify & YouTube Lite Fetch & Compare ---
     fun fetchIntoCompareSlot(url: String, isSlotA: Boolean) {
         if (url.isBlank()) return
         compareState.value = compareState.value.copy(isFetching = true, error = null, statusNote = null)
@@ -473,7 +477,7 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         val cur = compareState.value
         val a = cur.slotA ?: return
         val sb = StringBuilder()
-        sb.appendLine("StudioPulse Lite Metadata Report")
+        sb.appendLine("HALO Lite Metadata Report")
         sb.appendLine("A: ${a.title} (${a.tracks.size} items)")
         cur.slotB?.let { b ->
             sb.appendLine("B: ${b.title} (${b.tracks.size} items)")
@@ -492,11 +496,11 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
 
         viewModelScope.launch {
             val uri = downloadManager.saveTextExport(
-                "studiopulse_compare_${System.currentTimeMillis()}.txt",
+                "halo_compare_${System.currentTimeMillis()}.txt",
                 sb.toString()
             )
             compareState.value = cur.copy(
-                statusNote = if (uri != null) "Saved report to Downloads" else "Export failed"
+                statusNote = if (uri != null) "Saved report to Downloads/HALO" else "Export failed"
             )
         }
     }
@@ -557,6 +561,7 @@ class StudioPulseViewModel(application: Application) : AndroidViewModel(applicat
         val sheetOpen: Boolean,
         val banner: Boolean,
         val pageFrozen: Boolean,
+        val stillwaterActive: Boolean,
         val relayStatus: String?
     )
 }

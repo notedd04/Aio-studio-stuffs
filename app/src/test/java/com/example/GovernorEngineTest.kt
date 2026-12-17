@@ -351,4 +351,67 @@ class GovernorEngineTest {
         val settings = GovernorSettings(dataBudgetMb = 100f, graceBonusMb = 25f)
         assertEquals(125L * 1024L * 1024L, settings.effectiveBudgetBytes)
     }
+
+    @Test
+    fun staticFastFilterBlocksStreamsAndRangedMediaPrefetchAtZeroBytes() {
+        val scheduler = CooldownScheduler()
+        val settings = GovernorSettings(
+            mode = GovernorMode.ADAPTIVE_CELLULAR,
+            blockMediaStreams = true,
+            blockTelemetry = true
+        )
+
+        val hlsManifest = scheduler.evaluateStaticFast(
+            url = "https://cdn.example.com/live/master.m3u8",
+            method = "GET",
+            category = TrafficCategory.MEDIA_STREAM,
+            settings = settings,
+            networkType = NetworkType.CELLULAR_METERED,
+            cellularBytesUsed = 0L
+        )
+        assertTrue(hlsManifest is GateDecision.Reject)
+        assertEquals(RequestAction.BLOCKED_STREAM, (hlsManifest as GateDecision.Reject).action)
+
+        val rangedVideoPrefetch = scheduler.evaluateStaticFast(
+            url = "https://rr3---sn-4g5e6nsz.googlevideo.com/videoplayback?itag=18",
+            method = "GET",
+            category = TrafficCategory.GENERAL,
+            settings = settings,
+            networkType = NetworkType.CELLULAR_METERED,
+            cellularBytesUsed = 0L,
+            hasRangeHeader = true
+        )
+        assertTrue(rangedVideoPrefetch is GateDecision.Reject)
+        assertEquals(RequestAction.BLOCKED_STREAM, (rangedVideoPrefetch as GateDecision.Reject).action)
+    }
+
+    @Test
+    fun stillwaterHoldNeverExceedsEightSecondSafetyCap() = runTest {
+        assertEquals(8_000L, CooldownScheduler.STILLWATER_MAX_SAFETY_MS)
+        val scheduler = CooldownScheduler(backgroundScope)
+        val settings = GovernorSettings(
+            cooldownIntervalMs = 45_000L,
+            mode = GovernorMode.STRICT_ALL,
+            autoFreezeAfterLoad = true
+        )
+        scheduler.setPageFrozen(true)
+
+        val pending = async {
+            scheduler.evaluate(
+                url = "https://example.com/api/long_hold",
+                method = "GET",
+                category = TrafficCategory.GENERAL,
+                settings = settings,
+                networkType = NetworkType.CELLULAR_METERED,
+                cellularBytesUsed = 0L
+            )
+        }
+        delay(100L)
+        val item = scheduler.queuedItems.value.firstOrNull()
+        assertTrue(item != null)
+        assertTrue(item!!.totalWaitMs <= CooldownScheduler.STILLWATER_MAX_SAFETY_MS)
+        scheduler.setPageFrozen(false)
+        val result = pending.await()
+        assertTrue(result is GateDecision.Proceed)
+    }
 }

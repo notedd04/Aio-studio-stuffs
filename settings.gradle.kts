@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "StudioPulse"
+rootProject.name = "HALO"
 
 include(":app")

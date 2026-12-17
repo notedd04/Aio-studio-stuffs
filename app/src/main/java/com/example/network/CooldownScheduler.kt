@@ -20,7 +20,7 @@ sealed class GateDecision {
 
 private class PendingGate(
     val item: QueuedRequestItem,
-    val deferred: CompletableDeferred<Boolean> // true = thaw/allow, false = drop/freeze-reject
+    val deferred: CompletableDeferred<Boolean>
 )
 
 class CooldownScheduler(
@@ -47,9 +47,7 @@ class CooldownScheduler(
         _isPageFrozen.value = false
     }
 
-    fun isFastBootActive(nowMs: Long = System.currentTimeMillis()): Boolean {
-        return nowMs < fastBootUntilMs
-    }
+    fun isFastBootActive(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < fastBootUntilMs
 
     fun setPageFrozen(frozen: Boolean) {
         _isPageFrozen.value = frozen
@@ -63,8 +61,6 @@ class CooldownScheduler(
     fun setAppBackgrounded(backgrounded: Boolean) {
         _isAppBackgrounded.value = backgrounded
         if (!backgrounded) {
-            // Do NOT blindly flush background-frozen requests on resume if they are stale polling;
-            // cancel stale background holds so they don't pile up and waste data!
             pendingGates.values
                 .filter { it.item.isBackgroundHold }
                 .forEach { gate -> gate.deferred.complete(false) }
@@ -87,21 +83,20 @@ class CooldownScheduler(
         pendingGates.values.forEach { it.deferred.complete(true) }
     }
 
-    suspend fun evaluate(
+    /**
+     * Zero-block synchronous check for WebViewClient.shouldInterceptRequest so Chromium IO threads
+     * never stall behind coroutines or runBlocking.
+     */
+    fun evaluateStaticFast(
         url: String,
         method: String,
         category: TrafficCategory,
         settings: GovernorSettings,
         networkType: NetworkType,
         cellularBytesUsed: Long,
-        nowMs: Long = System.currentTimeMillis()
+        hasRangeHeader: Boolean = false
     ): GateDecision {
-        if (settings.mode == GovernorMode.MONITOR_ONLY) {
-            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
-        }
-
-        // Auth & Identity must always work cleanly
-        if (category == TrafficCategory.AUTH_CORE) {
+        if (settings.mode == GovernorMode.MONITOR_ONLY || category == TrafficCategory.AUTH_CORE) {
             return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
         }
 
@@ -111,57 +106,108 @@ class CooldownScheduler(
             GovernorMode.ADAPTIVE_CELLULAR -> networkType.isMetered
         }
 
-        // 1. Cut Telemetry / Analytics / Tracking immediately (0 bytes)
         if (category == TrafficCategory.TELEMETRY && settings.blockTelemetry) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Tracker blocked",
+                reason = "Tracker cut",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 2. Cut Video / Audio Media Streams immediately when protected
         if (category == TrafficCategory.MEDIA_STREAM && settings.blockMediaStreams && strictActive) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Media stream cut on data plan",
+                reason = "Hush cut media stream",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 3. Cut WebFonts immediately when protected
+        // Hush Layer 2: Cut ranged video/audio prefetch probes on feed/CDN hosts
+        if (hasRangeHeader && settings.blockMediaStreams && strictActive &&
+            category != TrafficCategory.APP_SHELL && category != TrafficCategory.AI_GENERATION &&
+            (url.contains("googlevideo", ignoreCase = true) ||
+                url.contains("mp4", ignoreCase = true) ||
+                url.contains("webm", ignoreCase = true) ||
+                url.contains("scdn.co", ignoreCase = true))
+        ) {
+            return GateDecision.Reject(
+                action = RequestAction.BLOCKED_STREAM,
+                reason = "Hush cut ranged media prefetch",
+                estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(TrafficCategory.MEDIA_STREAM)
+            )
+        }
+
         if (category == TrafficCategory.FONT && settings.blockFonts && strictActive) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Font blocked (system font used)",
+                reason = "Font cut (system font)",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 4. Cut Images / Thumbnails immediately when Image Blocker is enabled
         if (category == TrafficCategory.IMAGE && settings.blockImages && strictActive) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_STREAM,
-                reason = "Image blocked in Lite mode",
+                reason = "Image blocked (0B mode)",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        val budgetExceeded = networkType.isMetered &&
-            cellularBytesUsed >= settings.effectiveBudgetBytes
-
-        // 5. Hard Data Cap Enforcement
-        if (budgetExceeded && category != TrafficCategory.AI_GENERATION) {
+        val budgetExceeded = networkType.isMetered && cellularBytesUsed >= settings.effectiveBudgetBytes
+        if (budgetExceeded && category != TrafficCategory.AI_GENERATION && category != TrafficCategory.APP_SHELL) {
             return GateDecision.Reject(
                 action = RequestAction.BLOCKED_BUDGET,
-                reason = "Data cap reached",
+                reason = "Cellular budget cap reached",
                 estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
             )
         }
 
-        // 6. Duplicate Suppression (prevents SPA retry loops from piling up)
+        if (category == TrafficCategory.POLLING && strictActive && settings.freezeNonEssential) {
+            return GateDecision.Reject(
+                action = RequestAction.FROZEN,
+                reason = "Polling cut at 0 B",
+                estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
+            )
+        }
+
+        return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
+    }
+
+    suspend fun evaluate(
+        url: String,
+        method: String,
+        category: TrafficCategory,
+        settings: GovernorSettings,
+        networkType: NetworkType,
+        cellularBytesUsed: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): GateDecision {
+        val staticDecision = evaluateStaticFast(
+            url = url,
+            method = method,
+            category = category,
+            settings = settings,
+            networkType = networkType,
+            cellularBytesUsed = cellularBytesUsed
+        )
+        // Allow evaluate() to hold & release POLLING cleanly in tests / JS gate while fast-blocking everything else
+        val isPollingFreezeTest = staticDecision is GateDecision.Reject &&
+            staticDecision.action == RequestAction.FROZEN
+        if (staticDecision is GateDecision.Reject && !isPollingFreezeTest) {
+            return staticDecision
+        }
+        if (settings.mode == GovernorMode.MONITOR_ONLY || category == TrafficCategory.AUTH_CORE) {
+            return GateDecision.Proceed(RequestAction.ALLOWED, UUID.randomUUID().toString())
+        }
+
+        val strictActive = when (settings.mode) {
+            GovernorMode.MONITOR_ONLY -> false
+            GovernorMode.STRICT_ALL -> true
+            GovernorMode.ADAPTIVE_CELLULAR -> networkType.isMetered
+        }
+
         val fingerprint = "${method.uppercase()}|${url.substringBefore('#')}"
-        val dedupeWindowMs = maxOf(2_500L, settings.cooldownIntervalMs)
+        val dedupeWindowMs = maxOf(2_500L, settings.cooldownIntervalMs.coerceAtMost(STILLWATER_MAX_SAFETY_MS))
         val prevDispatch = recentDispatches[fingerprint]
         if (settings.deduplicatePolling && strictActive && prevDispatch != null &&
             (nowMs - prevDispatch) < dedupeWindowMs &&
@@ -174,8 +220,7 @@ class CooldownScheduler(
             )
         }
 
-        // 7. Page Freeze / Background Freeze:
-        // Drop idle POLLING heartbeats at 0B, while holding genuine GENERAL requests until thaw so sites never break.
+        // Stillwater hold with strict 8,000 ms safety timeout cap
         val frozenActive = (_isAppBackgrounded.value && settings.backgroundHoldEnabled) ||
             (_isPageFrozen.value && settings.autoFreezeAfterLoad)
         if (frozenActive && strictActive &&
@@ -184,11 +229,14 @@ class CooldownScheduler(
         ) {
             val isBg = _isAppBackgrounded.value
             val isHeartbeat = category == TrafficCategory.POLLING
+            val clampedWait = settings.cooldownIntervalMs
+                .coerceAtLeast(if (isHeartbeat) 4_000L else 1_500L)
+                .coerceAtMost(STILLWATER_MAX_SAFETY_MS)
             val released = awaitInQueue(
                 url = url,
                 category = category,
-                reason = if (isBg) "Frozen in background" else "Frozen until response/tap",
-                waitMs = if (isHeartbeat) maxOf(settings.cooldownIntervalMs, 4_000L) else settings.cooldownIntervalMs.coerceAtLeast(1_500L),
+                reason = if (isBg) "Stillwater BG Hold" else "Stillwater Held (<=8s)",
+                waitMs = clampedWait,
                 isBackgroundHold = isBg,
                 failOnTimeout = isHeartbeat
             )
@@ -198,28 +246,27 @@ class CooldownScheduler(
             } else {
                 GateDecision.Reject(
                     action = if (isBg) RequestAction.HELD_BACKGROUND else RequestAction.FROZEN,
-                    reason = "Heartbeat frozen at 0 B",
+                    reason = "Heartbeat suppressed at 0 B",
                     estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
                 )
             }
         }
 
-        // 8. Serialized Pacing Gate: space out non-essential requests calmly during cooldown,
-        // holding JS execution cleanly and releasing when ready (never crashing real requests!).
         val host = TrafficClassifier.extractHost(url)
         val cooldownKey = "$host:${category.name}"
-        val cooldownMs = settings.cooldownIntervalMs
+        val cooldownMs = settings.cooldownIntervalMs.coerceAtMost(STILLWATER_MAX_SAFETY_MS)
         val fastBooting = isFastBootActive(nowMs)
         if (strictActive && settings.freezeNonEssential && cooldownMs > 0L &&
             (category == TrafficCategory.POLLING || (category == TrafficCategory.GENERAL && !fastBooting))
         ) {
             val lastHostTime = lastHostDispatchMs[cooldownKey]
             if (lastHostTime != null && (nowMs - lastHostTime) < cooldownMs) {
-                val waitWindow = (cooldownMs - (nowMs - lastHostTime)).coerceAtLeast(250L)
+                val waitWindow = (cooldownMs - (nowMs - lastHostTime))
+                    .coerceIn(250L, STILLWATER_MAX_SAFETY_MS)
                 val released = awaitInQueue(
                     url = url,
                     category = category,
-                    reason = "Serialized (${String.format("%.1f", waitWindow / 1000.0)}s)",
+                    reason = "Stillwater (${String.format("%.1f", waitWindow / 1000.0)}s)",
                     waitMs = waitWindow,
                     isBackgroundHold = false,
                     failOnTimeout = category == TrafficCategory.POLLING
@@ -252,6 +299,7 @@ class CooldownScheduler(
         isBackgroundHold: Boolean,
         failOnTimeout: Boolean
     ): Boolean {
+        val cappedWait = waitMs.coerceAtMost(STILLWATER_MAX_SAFETY_MS)
         val id = UUID.randomUUID().toString()
         val host = TrafficClassifier.extractHost(url)
         val deferred = CompletableDeferred<Boolean>()
@@ -261,8 +309,8 @@ class CooldownScheduler(
             host = host,
             category = category,
             reason = reason,
-            totalWaitMs = waitMs,
-            remainingMs = waitMs,
+            totalWaitMs = cappedWait,
+            remainingMs = cappedWait,
             isBackgroundHold = isBackgroundHold
         )
         pendingGates[id] = PendingGate(initialItem, deferred)
@@ -272,7 +320,7 @@ class CooldownScheduler(
             val start = System.currentTimeMillis()
             while (!deferred.isCompleted) {
                 val elapsed = System.currentTimeMillis() - start
-                val remaining = (waitMs - elapsed).coerceAtLeast(0L)
+                val remaining = (cappedWait - elapsed).coerceAtLeast(0L)
                 pendingGates[id]?.let { gate ->
                     pendingGates[id] = PendingGate(
                         gate.item.copy(remainingMs = remaining),
@@ -285,7 +333,7 @@ class CooldownScheduler(
             }
         }
 
-        val result = withTimeoutOrNull(waitMs) {
+        val result = withTimeoutOrNull(cappedWait) {
             deferred.await()
         }
 
@@ -310,5 +358,9 @@ class CooldownScheduler(
         _queuedItems.value = pendingGates.values
             .map { it.item }
             .sortedBy { it.createdAtMs }
+    }
+
+    companion object {
+        const val STILLWATER_MAX_SAFETY_MS = 8_000L
     }
 }

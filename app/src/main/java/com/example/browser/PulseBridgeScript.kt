@@ -14,6 +14,8 @@ object PulseBridgeScript {
           var bridge = window.StudioPulseBridge;
           if (!bridge) return;
 
+          var STILLWATER_SAFETY_MS = 8000;
+
           window.__spPolicy = {
             blockMedia: $blockMediaInitially,
             blockTelemetry: $blockTelemetryInitially,
@@ -25,6 +27,11 @@ object PulseBridgeScript {
           var inFlightFreezeRequests = 0;
           var domRunActive = false;
 
+          var origDateNow = Date.now.bind(Date);
+          var origPerfNow = (window.performance && window.performance.now)
+            ? window.performance.now.bind(window.performance)
+            : function() { return origDateNow(); };
+
           var origSetTimeout = window.setTimeout.bind(window);
           var origClearTimeout = window.clearTimeout.bind(window);
           var origSetInterval = window.setInterval.bind(window);
@@ -35,9 +42,73 @@ object PulseBridgeScript {
           var fakeTimeoutSeq = 100000;
           var activeRealTimers = Object.create(null);
 
+          // Stillwater virtualized clock state: subtracts frozen time so sites perceive instant network
+          var totalFrozenMs = 0;
+          var freezeStartedAtPerf = 0;
+          var wasFrozen = false;
+          var safetyThawTimer = null;
+
           function isLogicFrozen() {
             if (domRunActive) return false;
             return window.__spPolicy.frozen || window.__spFrozenLocks.size > 0 || inFlightFreezeRequests > 0;
+          }
+
+          function currentFrozenOffset() {
+            if (freezeStartedAtPerf > 0) {
+              return totalFrozenMs + Math.max(0, origPerfNow() - freezeStartedAtPerf);
+            }
+            return totalFrozenMs;
+          }
+
+          function syncFrozenTransition() {
+            var nowFrozen = isLogicFrozen();
+            if (nowFrozen && !wasFrozen) {
+              wasFrozen = true;
+              freezeStartedAtPerf = origPerfNow();
+              try { bridge.onStillwaterHoldChanged(true); } catch (e) {}
+              if (safetyThawTimer) origClearTimeout(safetyThawTimer);
+              safetyThawTimer = origSetTimeout(function() {
+                safetyThawTimer = null;
+                forceSafetyThaw();
+              }, STILLWATER_SAFETY_MS);
+            } else if (!nowFrozen && wasFrozen) {
+              wasFrozen = false;
+              if (freezeStartedAtPerf > 0) {
+                totalFrozenMs += Math.max(0, origPerfNow() - freezeStartedAtPerf);
+                freezeStartedAtPerf = 0;
+              }
+              if (safetyThawTimer) {
+                origClearTimeout(safetyThawTimer);
+                safetyThawTimer = null;
+              }
+              try { bridge.onStillwaterHoldChanged(false); } catch (e) {}
+              flushDeferredTimeouts();
+            }
+          }
+
+          function forceSafetyThaw() {
+            window.__spPolicy.frozen = false;
+            window.__spFrozenLocks.clear();
+            inFlightFreezeRequests = 0;
+            syncFrozenTransition();
+          }
+
+          // Virtualize Date.now & performance.now so JS timeouts never trigger during Stillwater pauses
+          try {
+            Date.now = function() {
+              return Math.floor(origDateNow() - currentFrozenOffset());
+            };
+          } catch (e) {}
+
+          if (window.performance && window.performance.now) {
+            try {
+              Object.defineProperty(window.performance, 'now', {
+                configurable: true,
+                value: function() {
+                  return Math.max(0, origPerfNow() - currentFrozenOffset());
+                }
+              });
+            } catch (e) {}
           }
 
           function flushDeferredTimeouts() {
@@ -63,7 +134,7 @@ object PulseBridgeScript {
 
           window.__setPulseFrozen = function(frozen) {
             window.__spPolicy.frozen = !!frozen;
-            if (!isLogicFrozen()) flushDeferredTimeouts();
+            syncFrozenTransition();
           };
 
           window.__setPulseGateLock = function(gateId, locked) {
@@ -71,12 +142,11 @@ object PulseBridgeScript {
               window.__spFrozenLocks.add(gateId);
             } else {
               window.__spFrozenLocks.delete(gateId);
-              if (!isLogicFrozen()) flushDeferredTimeouts();
             }
+            syncFrozenTransition();
           };
 
-          // Freeze JS timers (>25ms) & polling intervals while waiting for network/cooldown so website logic
-          // never sees timeouts or slow connections, while allowing micro-yields (<=25ms) so frameworks paint UI.
+          // Pause JS timers (>25ms) & polling intervals during Stillwater while keeping <=25ms UI paints smooth
           window.setTimeout = function(fn, delay) {
             var d = Number(delay) || 0;
             var args = Array.prototype.slice.call(arguments, 2);
@@ -129,22 +199,27 @@ object PulseBridgeScript {
           if (origRAF) {
             window.requestAnimationFrame = function(cb) {
               return origRAF(function(ts) {
+                var virtualTs = Math.max(0, ts - currentFrozenOffset());
                 if (isLogicFrozen()) {
                   origSetTimeout(function() {
                     if (!isLogicFrozen()) {
-                      origRAF(cb);
+                      origRAF(function(t2) { cb(Math.max(0, t2 - currentFrozenOffset())); });
                     } else {
-                      deferredTimeouts.push({ id: ++fakeTimeoutSeq, fn: function() { cb(performance.now()); }, delay: 0, args: [] });
+                      deferredTimeouts.push({
+                        id: ++fakeTimeoutSeq,
+                        fn: function() { cb(window.performance.now()); },
+                        delay: 0,
+                        args: []
+                      });
                     }
                   }, 120);
                   return;
                 }
-                return cb(ts);
+                return cb(virtualTs);
               });
             };
           }
 
-          // Signal Save-Data & constrained bandwidth to SPAs (AI Studio, YouTube, Spotify)
           if (window.__spPolicy.saveData) {
             try {
               Object.defineProperty(navigator, 'connection', {
@@ -167,6 +242,7 @@ object PulseBridgeScript {
           window.__spActiveAborts = new Set();
           window.__spSockets = new Set();
           window.__spEventSources = new Set();
+          window.__haloUserMediaUnlock = false;
           var gateSeq = 0;
 
           window.__updatePulsePolicy = function(blockMedia, blockTelemetry, saveData) {
@@ -174,7 +250,7 @@ object PulseBridgeScript {
             window.__spPolicy.blockTelemetry = !!blockTelemetry;
             window.__spPolicy.saveData = !!saveData;
             if (window.__spPolicy.blockMedia) {
-              purgeMediaElements();
+              hushEnforceMediaElements();
             }
           };
 
@@ -185,23 +261,24 @@ object PulseBridgeScript {
               delete window.__spPendingGates[gateId];
               resolver({ allowed: !!allowed, reason: reason || '' });
             }
-            if (!isLogicFrozen()) flushDeferredTimeouts();
+            syncFrozenTransition();
           };
 
           window.__studioPulseCutStreams = function() {
+            window.__haloUserMediaUnlock = false;
             window.__spActiveAborts.forEach(function(ctrl) {
-              try { ctrl.abort('StudioPulse stream cut'); } catch (e) {}
+              try { ctrl.abort('HALO Hush cut'); } catch (e) {}
             });
             window.__spActiveAborts.clear();
             window.__spSockets.forEach(function(ws) {
-              try { ws.close(1000, 'StudioPulse stream cut'); } catch (e) {}
+              try { ws.close(1000, 'HALO Hush cut'); } catch (e) {}
             });
             window.__spSockets.clear();
             window.__spEventSources.forEach(function(es) {
               try { es.close(); } catch (e) {}
             });
             window.__spEventSources.clear();
-            purgeMediaElements();
+            hushEnforceMediaElements();
             reportStreamCount();
           };
 
@@ -214,14 +291,27 @@ object PulseBridgeScript {
 
           function requestGate(url, method, kind) {
             return new Promise(function(resolve) {
-              var id = 'g_' + (++gateSeq) + '_' + Date.now();
+              var id = 'g_' + (++gateSeq) + '_' + origDateNow();
               window.__spPendingGates[id] = resolve;
               window.__spFrozenLocks.add(id);
+              syncFrozenTransition();
+              var gateGuard = origSetTimeout(function() {
+                if (window.__spPendingGates[id]) {
+                  window.__resolvePulseGate(id, true, '8s safety thaw');
+                }
+              }, STILLWATER_SAFETY_MS);
               try {
+                var wrappedResolve = function(res) {
+                  origClearTimeout(gateGuard);
+                  resolve(res);
+                };
+                window.__spPendingGates[id] = wrappedResolve;
                 bridge.requestGate(id, String(url || ''), String(method || 'GET'), String(kind || 'fetch'));
               } catch (e) {
+                origClearTimeout(gateGuard);
                 window.__spFrozenLocks.delete(id);
                 delete window.__spPendingGates[id];
+                syncFrozenTransition();
                 resolve({ allowed: true, reason: '' });
               }
             });
@@ -234,6 +324,8 @@ object PulseBridgeScript {
                    u.indexOf('makersuite') !== -1 ||
                    u.indexOf('alkali') !== -1 ||
                    u.indexOf('runprompt') !== -1 ||
+                   u.indexOf('backend-api/conversation') !== -1 ||
+                   u.indexOf('/api/append_message') !== -1 ||
                    (u.indexOf('aistudio.google.com') !== -1 && String(method || '').toUpperCase() === 'POST' && u.indexOf('rpc') !== -1);
           }
 
@@ -261,7 +353,6 @@ object PulseBridgeScript {
             }
           }
 
-          // Strip prefetch/preload/prerender tags and high-DPI srcset attributes before Chromium fetches them
           function stripPrefetchTags() {
             try {
               var links = document.querySelectorAll('link[rel="prefetch"], link[rel="preload"], link[rel="prerender"], link[rel="modulepreload"]');
@@ -288,7 +379,7 @@ object PulseBridgeScript {
                    u.indexOf('sentry.io') !== -1;
           }
 
-          // 1. Instrument window.fetch with Request-Coupled Freeze Gate
+          // 1. Instrumented window.fetch with Stillwater clock freeze & 8s guarantee
           var origFetch = window.fetch;
           if (origFetch) {
             window.fetch = function(input, init) {
@@ -301,11 +392,12 @@ object PulseBridgeScript {
                   if (isTelemetryUrl(url)) {
                     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
                   }
-                  return Promise.reject(new DOMException(decision.reason || 'Blocked by StudioPulse', 'AbortError'));
+                  return Promise.reject(new DOMException(decision.reason || 'Blocked by HALO', 'AbortError'));
                 }
 
                 if (!isAi) {
                   inFlightFreezeRequests++;
+                  syncFrozenTransition();
                 }
 
                 var controller = new AbortController();
@@ -331,15 +423,17 @@ object PulseBridgeScript {
                 return origFetch.call(window, input, nextInit).then(function(response) {
                   if (!isAi) {
                     inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
-                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                    syncFrozenTransition();
                   }
 
                   var contentType = (response.headers && response.headers.get('content-type')) || '';
-                  if (window.__spPolicy.blockMedia && (contentType.indexOf('video/') === 0 || contentType.indexOf('audio/') === 0)) {
-                    controller.abort('Media stream cut');
+                  if (window.__spPolicy.blockMedia && !window.__haloUserMediaUnlock &&
+                      (contentType.indexOf('video/') === 0 || contentType.indexOf('audio/') === 0)) {
+                    controller.abort('Hush cut');
                     window.__spActiveAborts.delete(controller);
                     reportStreamCount();
-                    return Promise.reject(new DOMException('Media stream blocked by StudioPulse', 'AbortError'));
+                    try { bridge.onHushBlocked('fetch_media'); } catch (e) {}
+                    return Promise.reject(new DOMException('Media cut by HALO Hush', 'AbortError'));
                   }
 
                   try {
@@ -389,7 +483,7 @@ object PulseBridgeScript {
                 }).catch(function(err) {
                   if (!isAi) {
                     inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
-                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                    syncFrozenTransition();
                   }
                   window.__spActiveAborts.delete(controller);
                   reportStreamCount();
@@ -399,7 +493,7 @@ object PulseBridgeScript {
             };
           }
 
-          // 2. Instrument XMLHttpRequest (blocks telemetry/frozen XHR before send)
+          // 2. Instrumented XMLHttpRequest
           if (window.XMLHttpRequest) {
             var origOpen = XMLHttpRequest.prototype.open;
             var origSend = XMLHttpRequest.prototype.send;
@@ -431,17 +525,18 @@ object PulseBridgeScript {
                 }
                 if (!isAi) {
                   inFlightFreezeRequests++;
+                  syncFrozenTransition();
                   var doneHandler = function() {
                     xhr.removeEventListener('loadend', doneHandler);
                     inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
-                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                    syncFrozenTransition();
                   };
                   xhr.addEventListener('loadend', doneHandler);
                 }
                 try { origSend.call(xhr, body); } catch (e) {
                   if (!isAi) {
                     inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
-                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                    syncFrozenTransition();
                   }
                 }
               });
@@ -453,7 +548,7 @@ object PulseBridgeScript {
             var origBeacon = navigator.sendBeacon.bind(navigator);
             navigator.sendBeacon = function(url, data) {
               if (window.__spPolicy.blockTelemetry) {
-                try { bridge.requestGate('beacon_' + Date.now(), String(url || ''), 'POST', 'beacon'); } catch (e) {}
+                try { bridge.requestGate('beacon_' + origDateNow(), String(url || ''), 'POST', 'beacon'); } catch (e) {}
                 return true;
               }
               return origBeacon(url, data);
@@ -493,47 +588,114 @@ object PulseBridgeScript {
             window.WebSocket.prototype = OrigWS.prototype;
           }
 
-          // 5. Media Element Blocker
-          function purgeMediaElements() {
-            if (!window.__spPolicy.blockMedia) return;
+          // 5. HUSH — 3-Layer Video & Stream Cutting
+          // Layer 1: Document-start preload="none" + neutralize autoplay attribute & setter
+          if (window.HTMLMediaElement) {
             try {
-              var media = document.querySelectorAll('video, audio');
-              media.forEach(function(el) {
-                if (!el.paused) el.pause();
-                if (el.src || el.srcObject) {
-                  el.removeAttribute('src');
-                  el.srcObject = null;
-                  el.load();
-                }
+              Object.defineProperty(HTMLMediaElement.prototype, 'autoplay', {
+                configurable: true,
+                get: function() { return false; },
+                set: function() {}
               });
             } catch (e) {}
-          }
 
-          if (window.HTMLMediaElement && HTMLMediaElement.prototype.play) {
             var origPlay = HTMLMediaElement.prototype.play;
             HTMLMediaElement.prototype.play = function() {
-              if (window.__spPolicy.blockMedia) {
+              if (window.__spPolicy.blockMedia && !this.dataset.haloUnlocked) {
                 try {
                   this.pause();
-                  bridge.requestGate('media_' + Date.now(), String(this.currentSrc || this.src || 'media://element'), 'GET', 'media');
+                  this.preload = 'none';
+                  injectPosterPill(this);
+                  bridge.onHushBlocked('autoplay');
                 } catch (e) {}
-                return Promise.reject(new DOMException('Media playback blocked by StudioPulse', 'NotAllowedError'));
+                return Promise.reject(new DOMException('Playback held by HALO Hush', 'NotAllowedError'));
               }
               return origPlay.apply(this, arguments);
             };
           }
 
-          // 6. DOM Observer for AI Studio Run/Stop + prefetch removal
-          function checkAiStudioDom() {
+          // Layer 2: Cut MediaSource / SourceBuffer.appendBuffer unless user tapped Play
+          if (window.SourceBuffer && SourceBuffer.prototype.appendBuffer) {
+            var origAppend = SourceBuffer.prototype.appendBuffer;
+            SourceBuffer.prototype.appendBuffer = function(data) {
+              if (window.__spPolicy.blockMedia && !window.__haloUserMediaUnlock) {
+                try { bridge.onHushBlocked('mse'); } catch (e) {}
+                return;
+              }
+              return origAppend.call(this, data);
+            };
+          }
+
+          // Layer 3: Strip autoplay/preload on feed elements + clickable poster-pill replacement
+          function injectPosterPill(mediaEl) {
             try {
-              var stopBtn = document.querySelector('button[aria-label*="Stop"], button[mattooltip*="Stop"]');
-              var isCurrentlyRunning = !!stopBtn && !stopBtn.disabled;
+              if (!mediaEl || mediaEl.dataset.haloPillAttached || mediaEl.dataset.haloUnlocked) return;
+              if (mediaEl.tagName !== 'VIDEO') return;
+              var parent = mediaEl.parentElement;
+              if (!parent) return;
+              mediaEl.dataset.haloPillAttached = '1';
+              var pill = document.createElement('button');
+              pill.type = 'button';
+              pill.textContent = 'HUSH • Tap to play (Lite)';
+              pill.style.cssText = 'position:relative;z-index:20;margin:6px auto;display:block;padding:8px 14px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(15,17,21,0.92);color:#F3F4F6;font:500 12px/1 sans-serif;cursor:pointer;';
+              pill.addEventListener('click', function(ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                window.__haloUserMediaUnlock = true;
+                mediaEl.dataset.haloUnlocked = '1';
+                mediaEl.preload = 'metadata';
+                if (pill.parentNode) pill.parentNode.removeChild(pill);
+                try { mediaEl.play(); } catch (err) {}
+              });
+              parent.insertBefore(pill, mediaEl.nextSibling);
+            } catch (e) {}
+          }
+
+          function hushEnforceMediaElements() {
+            if (!window.__spPolicy.blockMedia) return;
+            try {
+              var media = document.querySelectorAll('video, audio');
+              media.forEach(function(el) {
+                if (el.dataset.haloUnlocked) return;
+                el.preload = 'none';
+                el.removeAttribute('autoplay');
+                el.removeAttribute('loop');
+                if (!el.paused) el.pause();
+                if (el.tagName === 'VIDEO') injectPosterPill(el);
+                if (el.src || el.srcObject) {
+                  if (!el.dataset.haloSavedSrc && el.src) el.dataset.haloSavedSrc = el.src;
+                  el.removeAttribute('src');
+                  el.srcObject = null;
+                  try { el.load(); } catch (e) {}
+                }
+              });
+            } catch (e) {}
+          }
+
+          // Pause all media cleanly if tab is hidden or app backgrounded
+          document.addEventListener('visibilitychange', function() {
+            if (document.hidden) {
+              try {
+                document.querySelectorAll('video, audio').forEach(function(el) {
+                  if (!el.paused) el.pause();
+                });
+              } catch (e) {}
+            }
+          }, true);
+
+          // 6. Multi-Provider AI Run/Stop DOM Observer (AI Studio, ChatGPT, Gemini, Claude)
+          function checkAiDom() {
+            try {
+              var stopBtn = document.querySelector(
+                'button[aria-label*="Stop"], button[mattooltip*="Stop"], button[data-testid="stop-button"], button[aria-label*="stop generating" i]'
+              );
+              var isCurrentlyRunning = !!stopBtn && !stopBtn.disabled && stopBtn.offsetParent !== null;
               if (isCurrentlyRunning && !domRunActive) {
                 domRunActive = true;
                 bridge.onAiRunStarted(extractPromptHint());
               } else if (!isCurrentlyRunning && domRunActive) {
                 domRunActive = false;
-                var turns = document.querySelectorAll('[data-turn-role="model"], .model-prompt-container, ms-chat-turn');
+                var turns = document.querySelectorAll('[data-turn-role="model"], .model-prompt-container, ms-chat-turn, [data-message-author-role="assistant"]');
                 var lastText = '';
                 if (turns && turns.length > 0) {
                   lastText = (turns[turns.length - 1].innerText || '').trim().slice(0, 200);
@@ -546,40 +708,25 @@ object PulseBridgeScript {
           if (window.MutationObserver) {
             var obs = new MutationObserver(function() {
               stripPrefetchTags();
-              if (window.__spPolicy.blockMedia) purgeMediaElements();
-              checkAiStudioDom();
+              if (window.__spPolicy.blockMedia) hushEnforceMediaElements();
+              checkAiDom();
             });
             document.addEventListener('DOMContentLoaded', function() {
               stripPrefetchTags();
+              if (window.__spPolicy.blockMedia) hushEnforceMediaElements();
               if (document.documentElement) {
                 obs.observe(document.documentElement, { childList: true, subtree: true });
               }
             }, { once: true });
           }
 
-          // 7. Meter native Chromium HTTP/2 + Brotli resource transfers accurately
-          if (window.PerformanceObserver) {
-            try {
-              var perfObs = new PerformanceObserver(function(list) {
-                var entries = list.getEntries();
-                for (var i = 0; i < entries.length; i++) {
-                  var e = entries[i];
-                  if (e && e.transferSize > 0 && e.name) {
-                    try { bridge.onBytesTransferred(e.name, 'GET', e.transferSize); } catch (err) {}
-                  }
-                }
-              });
-              perfObs.observe({ entryTypes: ['resource'] });
-            } catch (e) {}
-          }
-
           var lastInteractionMs = 0;
           function notifyInteraction() {
-            var now = Date.now();
+            var now = origDateNow();
             if (now - lastInteractionMs > 600) {
               lastInteractionMs = now;
               window.__spPolicy.frozen = false;
-              if (!isLogicFrozen()) flushDeferredTimeouts();
+              syncFrozenTransition();
               try { bridge.onUserInteraction(); } catch (e) {}
             }
           }

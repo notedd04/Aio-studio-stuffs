@@ -11,6 +11,7 @@ object TrafficClassifier {
         "myaccount.google.com",
         "oauth2.googleapis.com",
         "signin.google.com",
+        "auth.openai.com",
         "github.com/login",
         "github.com/session"
     )
@@ -34,6 +35,8 @@ object TrafficClassifier {
         "alkali",
         "batchexecute",
         "runprompt",
+        "backend-api/conversation",
+        "/api/append_message",
         "/$" + "rpc",
         "/rpc/"
     )
@@ -44,7 +47,10 @@ object TrafficClassifier {
         "audio-fa.scdn.co",
         "audio4-fa.scdn.co",
         "akamaized.net",
-        "vimeo.com/video"
+        "vimeo.com/video",
+        "v16-webapp",
+        "v19-webapp",
+        "tiktokcdn.com"
     )
 
     private val mediaExtensions = listOf(
@@ -74,7 +80,8 @@ object TrafficClassifier {
         "pagead2.",
         "sentry.io",
         "pixel.spotify.com",
-        "adeventtracker.spotify.com"
+        "adeventtracker.spotify.com",
+        "browser-intake-datadoghq.com"
     )
 
     private val telemetryPathHints = listOf(
@@ -129,7 +136,7 @@ object TrafficClassifier {
             return TrafficCategory.AUTH_CORE
         }
 
-        // 2. Telemetry / Analytics / Ad beacons / YouTube & Spotify trackers
+        // 2. Telemetry / Analytics / Ad beacons
         if (telemetryHosts.any { host.contains(it) } || telemetryPathHints.any { lower.contains(it) }) {
             return TrafficCategory.TELEMETRY
         }
@@ -162,7 +169,7 @@ object TrafficClassifier {
             return TrafficCategory.IMAGE
         }
 
-        // 6. AI Studio RPC / Generation streams
+        // 6. AI Generation RPC / SSE streams
         if (aiGenerationHints.any { lower.contains(it) } ||
             (host.contains("aistudio.google.com") && method.equals("POST", ignoreCase = true))
         ) {
@@ -181,7 +188,8 @@ object TrafficClassifier {
                 host.contains("youtube.com") ||
                 host.contains("spotify.com") ||
                 host.contains("github.com") ||
-                host.contains("chatgpt.com")) &&
+                host.contains("chatgpt.com") ||
+                host.contains("gemini.google.com")) &&
                 (path == "/" || path.isEmpty() || !path.contains('.')))
         ) {
             return TrafficCategory.APP_SHELL

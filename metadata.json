@@ -1,6 +1,6 @@
 {
-  "name": "StudioPulse",
-  "description": "Persistent native Android browser for Google AI Studio with adaptive cellular data budgeting, request cooldown scheduling, stream blocking, and active-run completion notifications.",
+  "name": "HALO",
+  "description": "Edge-to-edge portrait browser built around one living 52dp glass orb, Stillwater clock-subtracted freeze, Hush 3-layer stream cutting, and quiet completion notifications.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

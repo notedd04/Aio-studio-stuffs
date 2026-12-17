@@ -3,15 +3,15 @@ package com.example.network
 enum class GovernorMode(val label: String, val subtitle: String) {
     ADAPTIVE_CELLULAR(
         label = "Adaptive",
-        subtitle = "Freeze & save strictly on cellular, fast on Wi-Fi"
+        subtitle = "Freeze & cut streams on cellular, unthrottled on Wi-Fi"
     ),
     STRICT_ALL(
-        label = "Max Freeze",
-        subtitle = "Freeze non-essential traffic on every network"
+        label = "Max Shield",
+        subtitle = "Enforce Stillwater & Hush on every network"
     ),
     MONITOR_ONLY(
         label = "Monitor",
-        subtitle = "Meter bytes without blocking"
+        subtitle = "Measure UID traffic without blocking"
     )
 }
 
@@ -40,9 +40,9 @@ enum class RequestAction(val label: String, val isBlockedOrHeld: Boolean) {
     FROZEN("Frozen", true),
     RELEASED_AFTER_COOLDOWN("Thawed", false),
     DEDUPLICATED("Deduped", true),
-    BLOCKED_STREAM("Cut", true),
+    BLOCKED_STREAM("Hush Cut", true),
     BLOCKED_BUDGET("Cap Cut", true),
-    HELD_BACKGROUND("BG Frozen", true),
+    HELD_BACKGROUND("BG Cut", true),
     CANCELLED("Dropped", true)
 }
 
@@ -110,7 +110,11 @@ data class TelemetrySnapshot(
     val sessionBytesConsumed: Long = 0L,
     val cellularBytesConsumed: Long = 0L,
     val estimatedBytesSaved: Long = 0L,
+    val videoBytesSaved: Long = 0L,
+    val imageBytesSaved: Long = 0L,
+    val trackerBytesSaved: Long = 0L,
     val cacheBytesSaved: Long = 0L,
+    val hushCutPulseSeq: Int = 0,
     val blockedCount: Int = 0,
     val frozenCount: Int = 0,
     val cacheHitCount: Int = 0,

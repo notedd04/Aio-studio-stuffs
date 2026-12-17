@@ -34,6 +34,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,6 +73,7 @@ class BrowserEngineController(
     private val stateDir = File(context.filesDir, "tab_states").apply { mkdirs() }
     private var serviceWorkerHooked = false
     private var freezeTimerJob: kotlinx.coroutines.Job? = null
+    private var activeContainerRef: android.widget.FrameLayout? = null
 
     private val jsBridge = PulseJsBridge(
         context = context,
@@ -79,10 +81,12 @@ class BrowserEngineController(
         governor = governor,
         repository = repository,
         scope = scope,
-        onInteractionCallback = { onUserInteractionThaw() }
+        onInteractionCallback = { onUserInteractionThaw() },
+        onStillwaterStateChanged = { active -> governor.setStillwaterHoldActive(active) }
     )
 
     fun attachActiveWebView(host: android.widget.FrameLayout) {
+        activeContainerRef = host
         val tabId = _state.value.activeTabId
         val target = getOrCreateWebView(tabId, _state.value.currentUrl)
         if (host.childCount == 1 && host.getChildAt(0) === target) return
@@ -117,13 +121,20 @@ class BrowserEngineController(
                 null
             )
         }
+        if (freeze) {
+            // Hard 8s safety auto-thaw for Stillwater consistency
+            freezeTimerJob = scope.launch {
+                delay(8_000L)
+                toggleManualFreeze(false)
+            }
+        }
     }
 
-    private fun scheduleIdleFreeze(delayMs: Long = 2_500L) {
+    private fun scheduleIdleFreeze(delayMs: Long = 3_000L) {
         freezeTimerJob?.cancel()
         if (!governor.settings.value.autoFreezeAfterLoad) return
         freezeTimerJob = scope.launch {
-            kotlinx.coroutines.delay(delayMs)
+            delay(delayMs)
             if (!governor.aiRunStatus.value.isRunning && governor.settings.value.autoFreezeAfterLoad) {
                 governor.setPageFrozen(true)
                 getActiveWebView()?.post {
@@ -447,7 +458,7 @@ class BrowserEngineController(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     CookieManager.getInstance().flush()
                     val finishedUrl = url ?: _state.value.currentUrl
-                    val finishedTitle = view?.title?.takeIf { it.isNotBlank() } ?: "StudioPulse"
+                    val finishedTitle = view?.title?.takeIf { it.isNotBlank() } ?: "HALO"
                     if (tabId == _state.value.activeTabId) {
                         _state.update {
                             it.copy(
@@ -461,7 +472,7 @@ class BrowserEngineController(
                         }
                     }
                     saveTabState(tabId, view)
-                    scheduleIdleFreeze(2_500L)
+                    scheduleIdleFreeze(3_000L)
                     scope.launch(Dispatchers.IO) {
                         repository.upsertTab(
                             BrowserTabEntity(
@@ -483,6 +494,14 @@ class BrowserEngineController(
                     crashed?.let {
                         (it.parent as? ViewGroup)?.removeView(it)
                         it.destroy()
+                    }
+                    // Auto-recover renderer seamlessly for the active tab without losing URL/session
+                    if (tabId == _state.value.activeTabId) {
+                        activeContainerRef?.post {
+                            activeContainerRef?.let { host ->
+                                attachActiveWebView(host)
+                            }
+                        }
                     }
                     return true
                 }
