@@ -165,18 +165,29 @@ class GovernorEngineTest {
         assertTrue(thawed is GateDecision.Proceed)
         assertEquals(RequestAction.RELEASED_AFTER_COOLDOWN, (thawed as GateDecision.Proceed).action)
 
-        // When frozen and not thawed, timeout drops request at 0 bytes instead of bursting
+        // When frozen and not thawed, POLLING heartbeats drop at 0 bytes while genuine GENERAL requests serialize & proceed
         scheduler.setPageFrozen(true)
-        val dropped = scheduler.evaluate(
-            url = "https://m.youtube.com/youtubei/v1/log",
+        val droppedPolling = scheduler.evaluate(
+            url = "https://m.youtube.com/youtubei/v1/log_heartbeat",
             method = "GET",
+            category = TrafficCategory.POLLING,
+            settings = settings,
+            networkType = NetworkType.CELLULAR_METERED,
+            cellularBytesUsed = 0L
+        )
+        assertTrue(droppedPolling is GateDecision.Reject)
+        assertEquals(RequestAction.FROZEN, (droppedPolling as GateDecision.Reject).action)
+
+        val serializedGeneral = scheduler.evaluate(
+            url = "https://m.youtube.com/youtubei/v1/player_api",
+            method = "POST",
             category = TrafficCategory.GENERAL,
             settings = settings,
             networkType = NetworkType.CELLULAR_METERED,
             cellularBytesUsed = 0L
         )
-        assertTrue(dropped is GateDecision.Reject)
-        assertEquals(RequestAction.FROZEN, (dropped as GateDecision.Reject).action)
+        assertTrue(serializedGeneral is GateDecision.Proceed)
+        assertEquals(RequestAction.RELEASED_AFTER_COOLDOWN, (serializedGeneral as GateDecision.Proceed).action)
     }
 
     @Test

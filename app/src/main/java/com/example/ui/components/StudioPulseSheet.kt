@@ -26,12 +26,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
@@ -82,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BrowserTabEntity
+import com.example.data.DomainRuleEntity
 import com.example.data.DownloadItemEntity
 import com.example.data.RunAlertEntity
 import com.example.network.GovernorMode
@@ -94,15 +94,13 @@ import com.example.ui.QuickSite
 import com.example.ui.SheetTab
 import com.example.ui.StudioPulseUiState
 import com.example.ui.ToolsSubTab
-import com.example.ui.theme.AmberGuard
+import com.example.ui.theme.AccentMuted
+import com.example.ui.theme.AccentPrimary
 import com.example.ui.theme.CarbonSurface
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElevatedCarbon
 import com.example.ui.theme.GlassBorder
-import com.example.ui.theme.MintVerified
 import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.PulseViolet
-import com.example.ui.theme.SignalCoral
+import com.example.ui.theme.SubtleContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -138,6 +136,7 @@ fun StudioPulseSheet(
     onReleaseAllQueued: () -> Unit,
     onCancelAllQueued: () -> Unit,
     onAddDomainRule: (String, String) -> Unit,
+    onDeleteDomainRule: (String) -> Unit,
     onNewTab: (String, String) -> Unit,
     onSwitchTab: (BrowserTabEntity) -> Unit,
     onCloseTab: (String) -> Unit,
@@ -221,11 +220,13 @@ fun StudioPulseSheet(
                 SheetTab.QUEUE -> QueueSection(
                     queued = state.queuedRequests,
                     events = state.recentEvents,
+                    domainRules = state.domainRules,
                     onReleaseQueued = onReleaseQueued,
                     onCancelQueued = onCancelQueued,
                     onReleaseAllQueued = onReleaseAllQueued,
                     onCancelAllQueued = onCancelAllQueued,
-                    onAddDomainRule = onAddDomainRule
+                    onAddDomainRule = onAddDomainRule,
+                    onDeleteDomainRule = onDeleteDomainRule
                 )
 
                 SheetTab.TOOLS -> ToolsSection(
@@ -277,7 +278,7 @@ private fun CompactBrowserBar(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { onNavigateUrl(urlInput) }),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = ElectricCyan,
+                    focusedBorderColor = AccentPrimary,
                     unfocusedBorderColor = GlassBorder,
                     focusedContainerColor = ElevatedCarbon,
                     unfocusedContainerColor = ElevatedCarbon
@@ -312,12 +313,12 @@ private fun CompactBrowserBar(
                 onClick = onCutStreams,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(SignalCoral.copy(alpha = 0.16f))
+                    .background(SubtleContainer)
             ) {
                 Icon(
                     Icons.Rounded.StopCircle,
                     contentDescription = stringResource(R.string.cd_cut_streams),
-                    tint = SignalCoral
+                    tint = TextPrimary
                 )
             }
         }
@@ -340,14 +341,10 @@ private fun CompactBrowserBar(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .background(
-                        if (state.isPageFrozen) ElectricCyan.copy(alpha = 0.18f)
-                        else MintVerified.copy(alpha = 0.14f)
-                    )
+                    .background(if (state.isPageFrozen) SubtleContainer else ElevatedCarbon)
                     .border(
                         1.dp,
-                        if (state.isPageFrozen) ElectricCyan.copy(alpha = 0.55f)
-                        else MintVerified.copy(alpha = 0.45f),
+                        if (state.isPageFrozen) AccentPrimary else GlassBorder,
                         RoundedCornerShape(10.dp)
                     )
                     .clickable { onToggleFreeze(!state.isPageFrozen) }
@@ -357,7 +354,7 @@ private fun CompactBrowserBar(
                 Text(
                     text = if (state.isPageFrozen) "Frozen • Tap to Thaw" else "Live • Tap to Freeze",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (state.isPageFrozen) ElectricCyan else MintVerified
+                    color = if (state.isPageFrozen) AccentPrimary else TextSecondary
                 )
             }
         }
@@ -394,7 +391,7 @@ private fun SheetTabBar(
                     .background(if (selected) ElevatedCarbon else Color.Transparent)
                     .border(
                         width = if (selected) 1.dp else 0.dp,
-                        color = if (selected) ElectricCyan.copy(alpha = 0.45f) else Color.Transparent,
+                        color = if (selected) GlassBorder else Color.Transparent,
                         shape = RoundedCornerShape(10.dp)
                     )
                     .clickable { onSelect(tab) }
@@ -403,7 +400,7 @@ private fun SheetTabBar(
                 Text(
                     text = "${tab.label}$badge",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (selected) ElectricCyan else TextSecondary,
+                    color = if (selected) TextPrimary else TextSecondary,
                     maxLines = 1
                 )
             }
@@ -431,7 +428,7 @@ private fun ExploreSection(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Protected Sites", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                Text("Freeze + Save-Data Active", style = MaterialTheme.typography.labelSmall, color = MintVerified)
+                Text("Freeze + Save-Data Active", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
             }
         }
 
@@ -462,9 +459,9 @@ private fun ExploreSection(
             ) {
                 Text("Tabs (${tabs.size})", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                 TextButton(onClick = { onNewTab("https://aistudio.google.com/", "AI Studio") }) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = AccentPrimary, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("New Tab", color = ElectricCyan)
+                    Text("New Tab", color = AccentPrimary)
                 }
             }
         }
@@ -481,10 +478,10 @@ private fun ExploreSection(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (active) ElectricCyan.copy(alpha = 0.14f) else ElevatedCarbon)
+                            .background(if (active) SubtleContainer else ElevatedCarbon)
                             .border(
                                 1.dp,
-                                if (active) ElectricCyan.copy(alpha = 0.5f) else GlassBorder,
+                                if (active) AccentPrimary else GlassBorder,
                                 RoundedCornerShape(12.dp)
                             )
                             .clickable { onSwitchTab(tab) }
@@ -493,12 +490,11 @@ private fun ExploreSection(
                         Text(
                             text = tab.title.take(18),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (active) ElectricCyan else TextPrimary,
+                            color = if (active) AccentPrimary else TextSecondary,
                             maxLines = 1
                         )
                         IconButton(
-                            onClick = { onCloseTab(tab.id) },
-                            modifier = Modifier.size(24.dp)
+                            onClick = { onCloseTab(tab.id) }
                         ) {
                             Icon(
                                 Icons.Rounded.Close,
@@ -521,7 +517,6 @@ private fun QuickSiteTile(
     modifier: Modifier = Modifier
 ) {
     val icon = when (site.name) {
-        "AI Studio", "ChatGPT" -> Icons.Rounded.AutoAwesome
         "YouTube" -> Icons.Rounded.PlayCircle
         "Spotify" -> Icons.Rounded.LibraryMusic
         "GitHub" -> Icons.Rounded.Terminal
@@ -542,7 +537,7 @@ private fun QuickSiteTile(
         Icon(
             imageVector = icon,
             contentDescription = site.name,
-            tint = ElectricCyan,
+            tint = AccentPrimary,
             modifier = Modifier.size(20.dp)
         )
         Text(
@@ -591,10 +586,10 @@ private fun ShieldSection(
                     .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp)
             ) {
-                MetricCell("USED", String.format("%.1fM", cellularMb), if (isCapHit) SignalCoral else ElectricCyan)
-                MetricCell("SAVED", String.format("%.1fM", savedMb), MintVerified)
-                MetricCell("0B CACHE", "${state.telemetry.cacheHitCount} hits", PulseViolet)
-                MetricCell("NET", state.networkType.label, if (state.networkType.isMetered) AmberGuard else MintVerified)
+                MetricCell("USED", String.format("%.1fM", cellularMb), AccentPrimary)
+                MetricCell("SAVED", String.format("%.1fM", savedMb), AccentPrimary)
+                MetricCell("0B CACHE", "${state.telemetry.cacheHitCount} hits", AccentMuted)
+                MetricCell("NET", state.networkType.label, AccentMuted)
             }
         }
 
@@ -607,7 +602,7 @@ private fun ShieldSection(
                     onClick = onApplyUltraLite,
                     modifier = Modifier.weight(1f).testTag("preset_ultra_lite")
                 ) {
-                    Text("Extreme 4MB Mode", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+                    Text("Extreme 4MB Mode", style = MaterialTheme.typography.labelSmall, color = AccentPrimary)
                 }
                 OutlinedButton(
                     onClick = onApplyBalanced,
@@ -631,7 +626,7 @@ private fun ShieldSection(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Data Cap", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Text("${capMb.roundToInt()} MB", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                    Text("${capMb.roundToInt()} MB", style = MaterialTheme.typography.labelMedium, color = AccentPrimary)
                 }
                 Slider(
                     value = state.settings.dataBudgetMb,
@@ -639,7 +634,7 @@ private fun ShieldSection(
                         onBudgetMbChanged(((raw / 10f).roundToInt() * 10f).coerceIn(10f, 2048f))
                     },
                     valueRange = 10f..2048f,
-                    colors = SliderDefaults.colors(thumbColor = ElectricCyan, activeTrackColor = ElectricCyan),
+                    colors = SliderDefaults.colors(thumbColor = AccentPrimary, activeTrackColor = AccentPrimary),
                     modifier = Modifier.testTag("data_budget_slider")
                 )
 
@@ -649,7 +644,7 @@ private fun ShieldSection(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Freeze Gate", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Text(String.format("%.1fs", cooldownSec), style = MaterialTheme.typography.labelMedium, color = PulseViolet)
+                    Text(String.format("%.1fs", cooldownSec), style = MaterialTheme.typography.labelMedium, color = AccentMuted)
                 }
                 Slider(
                     value = cooldownSec,
@@ -657,7 +652,7 @@ private fun ShieldSection(
                         onCooldownSecChanged(((raw * 2f).roundToInt() / 2f).coerceIn(0f, 30f))
                     },
                     valueRange = 0f..30f,
-                    colors = SliderDefaults.colors(thumbColor = PulseViolet, activeTrackColor = PulseViolet),
+                    colors = SliderDefaults.colors(thumbColor = AccentMuted, activeTrackColor = AccentMuted),
                     modifier = Modifier.testTag("cooldown_interval_slider")
                 )
             }
@@ -675,8 +670,8 @@ private fun ShieldSection(
                         onClick = { onModeSelected(mode) },
                         label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
-                            selectedLabelColor = ElectricCyan
+                            selectedContainerColor = SubtleContainer,
+                            selectedLabelColor = AccentPrimary
                         ),
                         modifier = Modifier.weight(1f)
                     )
@@ -761,7 +756,7 @@ private fun ShieldSection(
                         placeholder = { Text("https://your-codespace-relay/proxy", style = MaterialTheme.typography.bodySmall) },
                         textStyle = MaterialTheme.typography.labelSmall.copy(color = TextPrimary),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricCyan,
+                            focusedBorderColor = AccentPrimary,
                             unfocusedBorderColor = GlassBorder,
                             focusedContainerColor = ObsidianBg,
                             unfocusedContainerColor = ObsidianBg
@@ -770,14 +765,14 @@ private fun ShieldSection(
                         modifier = Modifier.weight(1f)
                     )
                     OutlinedButton(onClick = { onTestCompressionRelay(relayDraft) }) {
-                        Text("Test", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+                        Text("Test", style = MaterialTheme.typography.labelSmall, color = AccentPrimary)
                     }
                 }
                 state.relayTestStatus?.let { status ->
                     Text(
                         text = status,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (status.startsWith("Relay Ready")) MintVerified else AmberGuard
+                        color = if (status.startsWith("Relay Ready")) AccentPrimary else TextSecondary
                     )
                 }
             }
@@ -796,7 +791,7 @@ private fun ShieldSection(
                 }
                 if (isCapHit) {
                     OutlinedButton(onClick = onGrantGraceBurst) {
-                        Text("+25 MB Burst", style = MaterialTheme.typography.labelSmall, color = AmberGuard)
+                        Text("+25 MB Burst", style = MaterialTheme.typography.labelSmall, color = AccentPrimary)
                     }
                 }
             }
@@ -829,36 +824,86 @@ private fun CompactToggle(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = ElectricCyan)
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = ObsidianBg,
+                checkedTrackColor = AccentPrimary,
+                uncheckedThumbColor = TextSecondary,
+                uncheckedTrackColor = ObsidianBg,
+                uncheckedBorderColor = GlassBorder
+            )
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueSection(
     queued: List<QueuedRequestItem>,
     events: List<TrafficEvent>,
+    domainRules: List<DomainRuleEntity>,
     onReleaseQueued: (String) -> Unit,
     onCancelQueued: (String) -> Unit,
     onReleaseAllQueued: () -> Unit,
     onCancelAllQueued: () -> Unit,
-    onAddDomainRule: (String, String) -> Unit
+    onAddDomainRule: (String, String) -> Unit,
+    onDeleteDomainRule: (String) -> Unit
 ) {
     LazyColumn(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
+        if (domainRules.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Custom Rules (${domainRules.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        domainRules.forEach { rule ->
+                            FilterChip(
+                                selected = true,
+                                onClick = { onDeleteDomainRule(rule.hostPattern) },
+                                label = {
+                                    Text(
+                                        "${rule.policy}: ${rule.hostPattern}",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                trailingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Remove rule",
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = SubtleContainer,
+                                    selectedLabelColor = TextPrimary,
+                                    selectedTrailingIconColor = TextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Frozen (${queued.size})", style = MaterialTheme.typography.titleSmall, color = AmberGuard)
+                Text("Frozen (${queued.size})", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                 if (queued.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = onCancelAllQueued) { Text("Drop All", color = SignalCoral) }
-                        TextButton(onClick = onReleaseAllQueued) { Text("Thaw All", color = ElectricCyan) }
+                        TextButton(onClick = onCancelAllQueued) { Text("Drop All", color = TextSecondary) }
+                        TextButton(onClick = onReleaseAllQueued) { Text("Thaw All", color = AccentPrimary) }
                     }
                 }
             }
@@ -872,18 +917,18 @@ private fun QueueSection(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(ElevatedCarbon)
-                    .border(1.dp, AmberGuard.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(item.host, style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${item.category.label} • ${String.format("%.1fs", item.remainingMs / 1000f)}", style = MaterialTheme.typography.bodySmall, color = AmberGuard)
+                    Text("${item.category.label} • ${String.format("%.1fs", item.remainingMs / 1000f)}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                 }
                 IconButton(onClick = { onCancelQueued(item.id) }) {
-                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_cancel_request), tint = SignalCoral)
+                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_cancel_request), tint = TextSecondary)
                 }
                 IconButton(onClick = { onReleaseQueued(item.id) }) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_release_request), tint = ElectricCyan)
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_release_request), tint = AccentPrimary)
                 }
             }
         }
@@ -899,11 +944,9 @@ private fun QueueSection(
 
         items(events, key = { it.id }) { ev ->
             val color = when (ev.action) {
-                RequestAction.SERVED_FROM_CACHE, RequestAction.DOWNSCALED -> ElectricCyan
-                RequestAction.ALLOWED, RequestAction.RELEASED_AFTER_COOLDOWN -> MintVerified
-                RequestAction.FROZEN, RequestAction.HELD_BACKGROUND -> AmberGuard
-                RequestAction.DEDUPLICATED -> PulseViolet
-                else -> SignalCoral
+                RequestAction.SERVED_FROM_CACHE, RequestAction.DOWNSCALED -> AccentPrimary
+                RequestAction.ALLOWED, RequestAction.RELEASED_AFTER_COOLDOWN -> AccentMuted
+                else -> TextSecondary
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -912,16 +955,16 @@ private fun QueueSection(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(ElevatedCarbon.copy(alpha = 0.75f))
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(ev.host, style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val bytesLabel = if (ev.bytesSavedEstimate > 0L) "Saved ${formatBytes(ev.bytesSavedEstimate)}" else formatBytes(ev.bytesTransferred)
                     Text("${ev.category.label} • $bytesLabel", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                 }
-                Text(ev.action.label, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 8.dp))
-                IconButton(onClick = { onAddDomainRule(ev.host, "BLOCK") }, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Rounded.Block, contentDescription = "Block host", tint = SignalCoral, modifier = Modifier.size(16.dp))
+                Text(ev.action.label, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 4.dp))
+                IconButton(onClick = { onAddDomainRule(ev.host, "BLOCK") }) {
+                    Icon(Icons.Rounded.Block, contentDescription = "Block host", tint = TextSecondary, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -1001,7 +1044,7 @@ private fun DownloadsView(
                     placeholder = { Text("Direct file URL (checks size first)", style = MaterialTheme.typography.bodySmall) },
                     textStyle = MaterialTheme.typography.labelSmall.copy(color = TextPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = ElectricCyan,
+                        focusedBorderColor = AccentPrimary,
                         unfocusedBorderColor = GlassBorder,
                         focusedContainerColor = ElevatedCarbon,
                         unfocusedContainerColor = ElevatedCarbon
@@ -1016,7 +1059,7 @@ private fun DownloadsView(
                             dlUrl = ""
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianBg),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary, contentColor = ObsidianBg),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Rounded.Download, contentDescription = "Download", modifier = Modifier.size(18.dp))
@@ -1053,31 +1096,31 @@ private fun DownloadsView(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.fileName, style = MaterialTheme.typography.labelSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val sizeInfo = if (item.totalBytes > 0L) "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}" else formatBytes(item.downloadedBytes)
-                            Text("${item.status} • $sizeInfo", style = MaterialTheme.typography.bodySmall, color = if (item.status == "HELD_DATA") AmberGuard else TextSecondary)
+                            Text("${item.status} • $sizeInfo", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
                         if (item.status == "DOWNLOADING") {
                             IconButton(onClick = { onPause(item.id) }) {
-                                Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = AmberGuard)
+                                Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = AccentPrimary)
                             }
                         } else if (item.status == "PAUSED" || item.status == "HELD_DATA" || item.status == "FAILED") {
                             IconButton(onClick = { onResume(item.id) }) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume", tint = ElectricCyan)
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume", tint = AccentPrimary)
                             }
                         }
                         IconButton(onClick = { onDelete(item.id) }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = SignalCoral)
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
                         }
                     }
                     if (item.status == "DOWNLOADING" || item.status == "PAUSED") {
                         LinearProgressIndicator(
                             progress = { progress },
-                            color = ElectricCyan,
+                            color = AccentPrimary,
                             trackColor = ObsidianBg,
                             modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
                         )
                     }
                     if (item.errorNote.isNotBlank()) {
-                        Text(item.errorNote, style = MaterialTheme.typography.bodySmall, color = AmberGuard)
+                        Text(item.errorNote, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     }
                 }
             }
@@ -1103,7 +1146,7 @@ private fun MediaCompareView(
                 placeholder = { Text("Paste Spotify playlist/track or YouTube URL", style = MaterialTheme.typography.bodySmall) },
                 textStyle = MaterialTheme.typography.labelSmall.copy(color = TextPrimary),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PulseViolet,
+                    focusedBorderColor = AccentPrimary,
                     unfocusedBorderColor = GlassBorder,
                     focusedContainerColor = ElevatedCarbon,
                     unfocusedContainerColor = ElevatedCarbon
@@ -1116,12 +1159,12 @@ private fun MediaCompareView(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(onClick = { inputUrl = currentUrl }) {
-                    Text("Use Tab", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+                    Text("Use Tab", style = MaterialTheme.typography.labelSmall, color = AccentPrimary)
                 }
                 Button(
                     onClick = { onFetchSlot(inputUrl, true) },
                     enabled = !compare.isFetching && inputUrl.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = PulseViolet, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = SubtleContainer, contentColor = TextPrimary),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Fetch A", style = MaterialTheme.typography.labelSmall)
@@ -1129,7 +1172,7 @@ private fun MediaCompareView(
                 Button(
                     onClick = { onFetchSlot(inputUrl, false) },
                     enabled = !compare.isFetching && inputUrl.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianBg),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary, contentColor = ObsidianBg),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Fetch B", style = MaterialTheme.typography.labelSmall)
@@ -1139,12 +1182,12 @@ private fun MediaCompareView(
 
         compare.statusNote?.let { note ->
             item {
-                Text(note, style = MaterialTheme.typography.labelSmall, color = MintVerified)
+                Text(note, style = MaterialTheme.typography.labelSmall, color = AccentPrimary)
             }
         }
         compare.error?.let { err ->
             item {
-                Text(err, style = MaterialTheme.typography.labelSmall, color = SignalCoral)
+                Text(err, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
             }
         }
 
@@ -1164,7 +1207,7 @@ private fun MediaCompareView(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = AccentPrimary, modifier = Modifier.size(16.dp))
                             Text(
                                 "Match: ${diff.inBoth.size} • Only A: ${diff.onlyInA.size} • Only B: ${diff.onlyInB.size}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -1172,10 +1215,37 @@ private fun MediaCompareView(
                             )
                         }
                         TextButton(onClick = onExportReport) {
-                            Text("Export .txt", color = MintVerified)
+                            Text("Export .txt", color = AccentPrimary)
                         }
                     }
                 }
+            }
+            items(diff.onlyInA.take(15)) { track ->
+                Text(
+                    "+A ${track.title} — ${track.artist}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AccentPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            items(diff.onlyInB.take(15)) { track ->
+                Text(
+                    "-B ${track.title} — ${track.artist}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AccentMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            items(diff.inBoth.take(10)) { track ->
+                Text(
+                    "= ${track.title} — ${track.artist}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         } ?: compare.slotA?.let { a ->
             item {
@@ -1193,7 +1263,7 @@ private fun MediaCompareView(
                         Text("${a.tracks.size} items • ${a.bytesFetched / 1024} KB used", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     }
                     TextButton(onClick = onExportReport) {
-                        Text("Save .txt", color = MintVerified)
+                        Text("Save .txt", color = AccentPrimary)
                     }
                 }
             }
@@ -1222,7 +1292,7 @@ private fun AlertsView(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Offline Completion Alerts", style = MaterialTheme.typography.titleSmall, color = MintVerified)
+                Text("Offline Completion Alerts", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                 if (alerts.isNotEmpty()) {
                     TextButton(onClick = onClearAlerts) { Text("Clear", color = TextSecondary) }
                 }
@@ -1243,7 +1313,7 @@ private fun AlertsView(
                         .padding(10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MintVerified, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = AccentPrimary, modifier = Modifier.size(14.dp))
                         Text(alert.title, style = MaterialTheme.typography.labelSmall, color = TextPrimary)
                     }
                     Text(alert.responseSummary, style = MaterialTheme.typography.bodySmall, color = TextSecondary)

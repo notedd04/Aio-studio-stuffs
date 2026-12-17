@@ -1,24 +1,24 @@
 package com.example.ui.theme
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
 private val StudioPulseDarkScheme = darkColorScheme(
-    primary = ElectricCyan,
+    primary = AccentPrimary,
     onPrimary = ObsidianBg,
-    primaryContainer = DeepCyanContainer,
+    primaryContainer = SubtleContainer,
     onPrimaryContainer = TextPrimary,
-    secondary = PulseViolet,
-    onSecondary = TextPrimary,
-    secondaryContainer = DeepVioletContainer,
+    secondary = AccentMuted,
+    onSecondary = ObsidianBg,
+    secondaryContainer = ElevatedCarbon,
     onSecondaryContainer = TextPrimary,
-    tertiary = MintVerified,
+    tertiary = AccentMuted,
     onTertiary = ObsidianBg,
-    error = SignalCoral,
+    error = AccentMuted,
     onError = ObsidianBg,
     background = ObsidianBg,
     onBackground = TextPrimary,
@@ -31,8 +31,8 @@ private val StudioPulseDarkScheme = darkColorScheme(
 
 val StudioPulseShapes = Shapes(
     small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(24.dp)
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(22.dp)
 )
 
 @Composable

@@ -2,21 +2,16 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Studio Pulse — Deep Obsidian & Telemetry Accents
-val ObsidianBg = Color(0xFF090C12)
-val CarbonSurface = Color(0xFF121722)
-val ElevatedCarbon = Color(0xFF192130)
-val GlassBorder = Color(0xFF28334A)
+// Clean monochrome dark palette — minimal, calm, no multi-color neon noise
+val ObsidianBg = Color(0xFF0B0C0E)
+val CarbonSurface = Color(0xFF141619)
+val ElevatedCarbon = Color(0xFF1C1F24)
+val GlassBorder = Color(0xFF2B2F37)
 
-val ElectricCyan = Color(0xFF38BDF8)
-val DeepCyanContainer = Color(0xFF0C354D)
-val PulseViolet = Color(0xFFA855F7)
-val DeepVioletContainer = Color(0xFF31164B)
+val AccentPrimary = Color(0xFFF3F4F6)
+val AccentMuted = Color(0xFFD1D5DB)
+val SubtleContainer = Color(0xFF262A32)
 
-val AmberGuard = Color(0xFFF59E0B)
-val SignalCoral = Color(0xFFFB7185)
-val MintVerified = Color(0xFF34D399)
-
-val TextPrimary = Color(0xFFF1F5F9)
-val TextSecondary = Color(0xFF94A3B8)
-val TextMuted = Color(0xFF64748B)
+val TextPrimary = Color(0xFFF3F4F6)
+val TextSecondary = Color(0xFF9CA3AF)
+val TextMuted = Color(0xFF6B7280)

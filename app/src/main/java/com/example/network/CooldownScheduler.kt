@@ -174,8 +174,8 @@ class CooldownScheduler(
             )
         }
 
-        // 7. Page Freeze / Background Freeze: once page loaded or app backgrounded,
-        // freeze idle POLLING & non-essential background fetches at 0 bytes until user interacts
+        // 7. Page Freeze / Background Freeze:
+        // Drop idle POLLING heartbeats at 0B, while holding genuine GENERAL requests until thaw so sites never break.
         val frozenActive = (_isAppBackgrounded.value && settings.backgroundHoldEnabled) ||
             (_isPageFrozen.value && settings.autoFreezeAfterLoad)
         if (frozenActive && strictActive &&
@@ -183,13 +183,14 @@ class CooldownScheduler(
             category != TrafficCategory.APP_SHELL
         ) {
             val isBg = _isAppBackgrounded.value
+            val isHeartbeat = category == TrafficCategory.POLLING
             val released = awaitInQueue(
                 url = url,
                 category = category,
-                reason = if (isBg) "Frozen in background" else "Page frozen (tap to resume)",
-                waitMs = maxOf(settings.cooldownIntervalMs, 4_000L),
+                reason = if (isBg) "Frozen in background" else "Frozen until response/tap",
+                waitMs = if (isHeartbeat) maxOf(settings.cooldownIntervalMs, 4_000L) else settings.cooldownIntervalMs.coerceAtLeast(1_500L),
                 isBackgroundHold = isBg,
-                failOnTimeout = true
+                failOnTimeout = isHeartbeat
             )
             return if (released) {
                 recordDispatch(fingerprint, TrafficClassifier.extractHost(url))
@@ -197,14 +198,14 @@ class CooldownScheduler(
             } else {
                 GateDecision.Reject(
                     action = if (isBg) RequestAction.HELD_BACKGROUND else RequestAction.FROZEN,
-                    reason = "Frozen at 0 B until resume",
+                    reason = "Heartbeat frozen at 0 B",
                     estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
                 )
             }
         }
 
-        // 8. Freeze-First Pacing Gate: if cooldown window hasn't cleared, freeze request and DROP on timeout
-        // unless user explicitly thaws it (prevents piling up & burning cellular bundle!).
+        // 8. Serialized Pacing Gate: space out non-essential requests calmly during cooldown,
+        // holding JS execution cleanly and releasing when ready (never crashing real requests!).
         val host = TrafficClassifier.extractHost(url)
         val cooldownKey = "$host:${category.name}"
         val cooldownMs = settings.cooldownIntervalMs
@@ -214,14 +215,14 @@ class CooldownScheduler(
         ) {
             val lastHostTime = lastHostDispatchMs[cooldownKey]
             if (lastHostTime != null && (nowMs - lastHostTime) < cooldownMs) {
-                val waitWindow = (cooldownMs - (nowMs - lastHostTime)).coerceAtLeast(500L)
+                val waitWindow = (cooldownMs - (nowMs - lastHostTime)).coerceAtLeast(250L)
                 val released = awaitInQueue(
                     url = url,
                     category = category,
-                    reason = "Frozen (${waitWindow / 1000.0}s gate)",
+                    reason = "Serialized (${String.format("%.1f", waitWindow / 1000.0)}s)",
                     waitMs = waitWindow,
                     isBackgroundHold = false,
-                    failOnTimeout = true // Critical: NEVER dump piled-up bursts onto cellular!
+                    failOnTimeout = category == TrafficCategory.POLLING
                 )
                 return if (released) {
                     recordDispatch(fingerprint, cooldownKey)
@@ -232,7 +233,7 @@ class CooldownScheduler(
                 } else {
                     GateDecision.Reject(
                         action = RequestAction.FROZEN,
-                        reason = "Frozen & dropped to save bundle",
+                        reason = "Polling frozen at 0 B",
                         estimatedSavedBytes = TrafficClassifier.estimateSavedBytes(category)
                     )
                 }

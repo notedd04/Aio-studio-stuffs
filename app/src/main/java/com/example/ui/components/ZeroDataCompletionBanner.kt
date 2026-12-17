@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.webkit.WebView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,7 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
@@ -44,16 +45,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import android.webkit.WebView
 import com.example.R
 import com.example.data.RunAlertEntity
+import com.example.ui.theme.AccentPrimary
 import com.example.ui.theme.CarbonSurface
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElevatedCarbon
 import com.example.ui.theme.GlassBorder
-import com.example.ui.theme.MintVerified
 import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.PulseViolet
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
@@ -80,9 +78,9 @@ fun ZeroDataCompletionBanner(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("zero_data_completion_banner")
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(CarbonSurface.copy(alpha = 0.96f))
-                    .border(1.dp, MintVerified.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
                     .clickable { expanded = !expanded }
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
@@ -92,26 +90,26 @@ fun ZeroDataCompletionBanner(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
+                        imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = MintVerified,
+                        tint = AccentPrimary,
                         modifier = Modifier.size(18.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         val secs = item.durationMs / 1000.0
                         Text(
                             text = if (item.durationMs > 0L) {
-                                String.format("AI Studio Complete • %.1fs (0 B re-fetch)", secs)
+                                String.format("Task Complete • %.1fs (Cached)", secs)
                             } else {
-                                "AI Studio Complete (Cached Local)"
+                                "Task Complete (Cached)"
                             },
                             style = MaterialTheme.typography.titleSmall,
-                            color = MintVerified
+                            color = TextPrimary
                         )
                         Text(
                             text = item.responseSummary,
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextPrimary,
+                            color = TextSecondary,
                             maxLines = if (expanded) 8 else 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -145,11 +143,11 @@ fun AuthPopupDialog(
     ) {
         Surface(
             color = ObsidianBg,
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .padding(16.dp)
-                .border(1.dp, GlassBorder, RoundedCornerShape(20.dp))
+                .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
@@ -167,11 +165,11 @@ fun AuthPopupDialog(
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = ElectricCyan,
+                            tint = TextPrimary,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Google Sign-In Session",
+                            text = "Sign-In Session",
                             style = MaterialTheme.typography.titleSmall,
                             color = TextPrimary
                         )

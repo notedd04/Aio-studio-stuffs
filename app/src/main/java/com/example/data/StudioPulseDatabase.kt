@@ -142,7 +142,7 @@ abstract class StudioPulseDatabase : RoomDatabase() {
                 context.applicationContext,
                 StudioPulseDatabase::class.java,
                 "studio_pulse.db"
-            ).fallbackToDestructiveMigration().build()
+            ).fallbackToDestructiveMigration(true).build()
         }
     }
 }

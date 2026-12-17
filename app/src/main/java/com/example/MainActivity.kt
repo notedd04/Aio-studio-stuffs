@@ -46,7 +46,7 @@ import com.example.ui.components.AuthPopupDialog
 import com.example.ui.components.FloatingPulseOrb
 import com.example.ui.components.StudioPulseSheet
 import com.example.ui.components.ZeroDataCompletionBanner
-import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.AccentPrimary
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.StudioPulseTheme
 
@@ -193,7 +193,7 @@ fun StudioPulseWorkspace(
             if (state.browser.isLoading && state.browser.progress in 1..99) {
                 LinearProgressIndicator(
                     progress = { state.browser.progress / 100f },
-                    color = ElectricCyan,
+                    color = AccentPrimary,
                     trackColor = ObsidianBg,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -259,6 +259,7 @@ fun StudioPulseWorkspace(
                 onReleaseAllQueued = viewModel::releaseAllQueued,
                 onCancelAllQueued = viewModel::cancelAllQueued,
                 onAddDomainRule = viewModel::addDomainRule,
+                onDeleteDomainRule = viewModel::deleteDomainRule,
                 onNewTab = viewModel::createNewTab,
                 onSwitchTab = viewModel::switchTab,
                 onCloseTab = viewModel::closeTab,

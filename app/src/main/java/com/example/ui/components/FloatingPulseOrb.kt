@@ -1,15 +1,8 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,11 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -47,13 +36,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.network.NetworkType
-import com.example.ui.theme.AmberGuard
+import com.example.ui.theme.AccentPrimary
 import com.example.ui.theme.CarbonSurface
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.ElevatedCarbon
-import com.example.ui.theme.MintVerified
-import com.example.ui.theme.PulseViolet
-import com.example.ui.theme.SignalCoral
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.TextSecondary
 import kotlin.math.roundToInt
 
 @Composable
@@ -71,32 +57,15 @@ fun FloatingPulseOrb(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    val orbSizeDp = 50.dp
+    val orbSizeDp = 48.dp
     val orbSizePx = with(density) { orbSizeDp.toPx() }
     val edgeMarginPx = with(density) { 12.dp.toPx() }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "orb_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "orb_alpha"
-    )
-
-    val ringColor by animateColorAsState(
-        targetValue = when {
-            budgetExceeded -> SignalCoral
-            isAiRunning -> PulseViolet
-            frozenCount > 0 -> AmberGuard
-            isPageFrozen -> ElectricCyan
-            networkType == NetworkType.CELLULAR_METERED -> ElectricCyan
-            else -> MintVerified
-        },
-        label = "orb_ring_color"
-    )
+    val borderColor = if (isPageFrozen || frozenCount > 0 || isAiRunning || budgetExceeded) {
+        AccentPrimary.copy(alpha = 0.55f)
+    } else {
+        GlassBorder
+    }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val maxW = with(density) { maxWidth.toPx() }
@@ -118,12 +87,12 @@ fun FloatingPulseOrb(
         val animatedX by animateFloatAsState(
             targetValue = targetX,
             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-            label = "orb_x"
+            label = "handle_x"
         )
         val animatedY by animateFloatAsState(
             targetValue = targetY,
             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-            label = "orb_y"
+            label = "handle_y"
         )
 
         val currentX = if (isDragging) targetX else animatedX
@@ -139,19 +108,11 @@ fun FloatingPulseOrb(
                 .size(orbSizeDp)
                 .minimumInteractiveComponentSize()
                 .testTag("floating_pulse_orb")
-                .semantics { contentDescription = "Open StudioPulse controls" }
-                .shadow(14.dp, CircleShape, ambientColor = ringColor.copy(alpha = 0.45f))
+                .semantics { contentDescription = "Open browser controls (${networkType.label})" }
+                .shadow(10.dp, CircleShape)
                 .clip(CircleShape)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(ElevatedCarbon.copy(alpha = 0.96f), CarbonSurface.copy(alpha = 0.96f))
-                    )
-                )
-                .border(
-                    width = 1.6.dp,
-                    color = ringColor.copy(alpha = if (isAiRunning || frozenCount > 0) pulseAlpha else 0.78f),
-                    shape = CircleShape
-                )
+                .background(CarbonSurface.copy(alpha = 0.94f))
+                .border(1.dp, borderColor, CircleShape)
                 .pointerInput(usableW, usableH) {
                     detectDragGestures(
                         onDragStart = { isDragging = true },
@@ -177,56 +138,51 @@ fun FloatingPulseOrb(
                 }
                 .clickable(onClick = onOpenSheet)
         ) {
-            // Crisp minimalist 4-point neural spark icon drawn in Canvas
-            Canvas(modifier = Modifier.size(26.dp)) {
-                val cx = size.width / 2f
-                val cy = size.height / 2f
-                val outerR = size.minDimension * 0.44f
-                val innerR = size.minDimension * 0.14f
-
-                drawCircle(
-                    color = ringColor.copy(alpha = 0.28f),
-                    radius = size.minDimension * 0.48f,
-                    style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                val spark = Path().apply {
-                    moveTo(cx, cy - outerR)
-                    lineTo(cx + innerR, cy - innerR)
-                    lineTo(cx + outerR, cy)
-                    lineTo(cx + innerR, cy + innerR)
-                    lineTo(cx, cy + outerR)
-                    lineTo(cx - innerR, cy + innerR)
-                    lineTo(cx - outerR, cy)
-                    lineTo(cx - innerR, cy - innerR)
-                    close()
-                }
-                drawPath(
-                    path = spark,
-                    brush = Brush.linearGradient(
-                        colors = listOf(ElectricCyan, PulseViolet),
-                        start = Offset(0f, 0f),
-                        end = Offset(size.width, size.height)
+            // Minimalist utility handle lines (pause bars when frozen, clean menu lines when live)
+            Canvas(modifier = Modifier.size(18.dp)) {
+                val stroke = 2.dp.toPx()
+                if (isPageFrozen) {
+                    val leftX = size.width * 0.34f
+                    val rightX = size.width * 0.66f
+                    drawLine(
+                        color = AccentPrimary,
+                        start = Offset(leftX, size.height * 0.22f),
+                        end = Offset(leftX, size.height * 0.78f),
+                        strokeWidth = stroke,
+                        cap = StrokeCap.Round
                     )
-                )
+                    drawLine(
+                        color = AccentPrimary,
+                        start = Offset(rightX, size.height * 0.22f),
+                        end = Offset(rightX, size.height * 0.78f),
+                        strokeWidth = stroke,
+                        cap = StrokeCap.Round
+                    )
+                } else {
+                    val ys = listOf(0.28f, 0.50f, 0.72f)
+                    val widths = listOf(0.84f, 0.62f, 0.84f)
+                    ys.forEachIndexed { idx, yFrac ->
+                        val startX = size.width * (1f - widths[idx]) / 2f
+                        val endX = size.width - startX
+                        drawLine(
+                            color = if (idx == 1) TextSecondary else AccentPrimary,
+                            start = Offset(startX, size.height * yFrac),
+                            end = Offset(endX, size.height * yFrac),
+                            strokeWidth = stroke,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
             }
 
-            if (frozenCount > 0 || activeDownloadCount > 0 || isAiRunning || isPageFrozen) {
+            if (activeDownloadCount > 0 || isAiRunning || frozenCount > 0) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = (-7).dp, y = 7.dp)
-                        .size(8.dp)
+                        .offset(x = (-8).dp, y = 8.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
-                        .background(
-                            when {
-                                isAiRunning -> PulseViolet
-                                frozenCount > 0 -> AmberGuard
-                                isPageFrozen -> ElectricCyan
-                                else -> MintVerified
-                            }
-                        )
-                        .border(1.dp, CarbonSurface, CircleShape)
+                        .background(AccentPrimary)
                 )
             }
         }

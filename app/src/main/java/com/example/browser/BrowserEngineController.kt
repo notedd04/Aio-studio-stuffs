@@ -28,6 +28,7 @@ import com.example.data.DownloadManagerEngine
 import com.example.data.StudioPulseRepository
 import com.example.network.GovernorMode
 import com.example.network.NetworkGovernor
+import com.example.network.NetworkType
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -266,12 +267,19 @@ class BrowserEngineController(
 
     private fun syncWebViewImageBlocking() {
         val settings = governor.settings.value
+        val netType = governor.networkType.value
         val strict = settings.mode == GovernorMode.STRICT_ALL ||
-            (settings.mode == GovernorMode.ADAPTIVE_CELLULAR && governor.networkType.value.isMetered)
+            (settings.mode == GovernorMode.ADAPTIVE_CELLULAR && netType.isMetered)
         val blockImages = strict && settings.blockImages
+        val targetCacheMode = if (netType == NetworkType.OFFLINE) {
+            WebSettings.LOAD_CACHE_ONLY
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
         webViews.values.forEach { wv ->
             wv.post {
                 wv.settings.blockNetworkImage = blockImages
+                wv.settings.cacheMode = targetCacheMode
             }
         }
     }

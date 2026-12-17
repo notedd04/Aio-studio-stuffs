@@ -392,19 +392,11 @@ class NetworkGovernor(
         val relayConfigured = currentSettings.compressionRelayUrl.trim().startsWith("https://")
         val imageRewritten = strictActive && currentSettings.lowQualityGate &&
             category == TrafficCategory.IMAGE && LowQualityGate.rewriteImageUrl(url) != url
-        val shouldStripHtml = strictActive && currentSettings.lowQualityGate &&
-            request.isForMainFrame && category != TrafficCategory.AUTH_CORE
-        val shouldCacheBundle = currentSettings.cacheStaticBundles &&
-            assetCache != null &&
-            ruleOverride != "BYPASS_CACHE" &&
-            assetCache.isCacheableCandidate(url, method)
 
-        // Let Chromium handle HTTP/2, Brotli, CORS, and cookies natively whenever we aren't
-        // stripping HTML, downscaling/relaying assets, or caching static bundles.
-        val needsOkHttpProxy = shouldCacheBundle ||
-            imageRewritten ||
-            shouldStripHtml ||
-            (relayConfigured && (request.isForMainFrame || category == TrafficCategory.IMAGE))
+        // Let Chromium handle ALL HTML, JS, CSS, WASM, cookies, CORS, and HTTP/2/Brotli natively!
+        // Only proxy via OkHttp for explicit CDN thumbnail downscaling or user-configured Compression Relay.
+        val needsOkHttpProxy = imageRewritten ||
+            (relayConfigured && (request.isForMainFrame || category == TrafficCategory.IMAGE) && category != TrafficCategory.AUTH_CORE)
 
         if (!needsOkHttpProxy) {
             return null
@@ -635,10 +627,11 @@ class NetworkGovernor(
                 )
             }
 
+            val cache = assetCache
             val shouldCacheBundle = currentSettings.cacheStaticBundles &&
-                assetCache != null &&
+                cache != null &&
                 response.code == 200 &&
-                assetCache.isCacheableCandidate(url, method, mimeType)
+                cache.isCacheableCandidate(url, method, mimeType)
 
             val effectiveAction = if (wasDownscaled) RequestAction.DOWNSCALED else actionUsed
 
@@ -654,8 +647,8 @@ class NetworkGovernor(
                 onClose = { totalRead, capturedBytes ->
                     activeCalls.remove(callId)
                     runCatching { response.close() }
-                    if (shouldCacheBundle && capturedBytes != null && capturedBytes.isNotEmpty()) {
-                        assetCache?.put(url, capturedBytes, mimeType, charset)
+                    if (cache != null && shouldCacheBundle && capturedBytes != null && capturedBytes.isNotEmpty()) {
+                        cache.put(url, capturedBytes, mimeType, charset)
                     }
                     if (wasDownscaled) {
                         savedBytes.addAndGet(120_000L)

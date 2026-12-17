@@ -21,29 +21,123 @@ object PulseBridgeScript {
             frozen: false
           };
 
+          window.__spFrozenLocks = new Set();
+          var inFlightFreezeRequests = 0;
+          var domRunActive = false;
+
+          var origSetTimeout = window.setTimeout.bind(window);
+          var origClearTimeout = window.clearTimeout.bind(window);
+          var origSetInterval = window.setInterval.bind(window);
+          var origRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+
+          var deferredTimeouts = [];
+          var canceledTimeoutIds = new Set();
+          var fakeTimeoutSeq = 100000;
+          var activeRealTimers = Object.create(null);
+
+          function isLogicFrozen() {
+            if (domRunActive) return false;
+            return window.__spPolicy.frozen || window.__spFrozenLocks.size > 0 || inFlightFreezeRequests > 0;
+          }
+
+          function flushDeferredTimeouts() {
+            if (isLogicFrozen() || deferredTimeouts.length === 0) return;
+            var batch = deferredTimeouts.splice(0, deferredTimeouts.length);
+            for (var i = 0; i < batch.length; i++) {
+              (function(entry) {
+                if (canceledTimeoutIds.has(entry.id)) {
+                  canceledTimeoutIds.delete(entry.id);
+                  return;
+                }
+                origSetTimeout(function() {
+                  if (canceledTimeoutIds.has(entry.id)) return;
+                  if (typeof entry.fn === 'function') {
+                    entry.fn.apply(window, entry.args);
+                  } else if (typeof entry.fn === 'string') {
+                    try { (0, eval)(entry.fn); } catch (e) {}
+                  }
+                }, Math.min(entry.delay || 0, 50));
+              })(batch[i]);
+            }
+          }
+
           window.__setPulseFrozen = function(frozen) {
             window.__spPolicy.frozen = !!frozen;
+            if (!isLogicFrozen()) flushDeferredTimeouts();
           };
 
-          // Freeze background polling intervals & animation frames while page is idle-frozen
-          var origSetInterval = window.setInterval;
-          if (origSetInterval) {
-            window.setInterval = function(fn, delay) {
-              var args = Array.prototype.slice.call(arguments, 2);
-              return origSetInterval(function() {
-                if (window.__spPolicy.frozen && !domRunActive) return;
-                if (typeof fn === 'function') return fn.apply(this, args);
-              }, delay);
-            };
-          }
-          var origRAF = window.requestAnimationFrame;
+          window.__setPulseGateLock = function(gateId, locked) {
+            if (locked) {
+              window.__spFrozenLocks.add(gateId);
+            } else {
+              window.__spFrozenLocks.delete(gateId);
+              if (!isLogicFrozen()) flushDeferredTimeouts();
+            }
+          };
+
+          // Freeze JS timers (>25ms) & polling intervals while waiting for network/cooldown so website logic
+          // never sees timeouts or slow connections, while allowing micro-yields (<=25ms) so frameworks paint UI.
+          window.setTimeout = function(fn, delay) {
+            var d = Number(delay) || 0;
+            var args = Array.prototype.slice.call(arguments, 2);
+            if (d <= 25) {
+              return origSetTimeout.apply(window, arguments);
+            }
+            var virtualId = ++fakeTimeoutSeq;
+            if (isLogicFrozen()) {
+              deferredTimeouts.push({ id: virtualId, fn: fn, delay: d, args: args });
+              return virtualId;
+            }
+            var realId = origSetTimeout(function() {
+              delete activeRealTimers[virtualId];
+              if (canceledTimeoutIds.has(virtualId)) {
+                canceledTimeoutIds.delete(virtualId);
+                return;
+              }
+              if (isLogicFrozen()) {
+                deferredTimeouts.push({ id: virtualId, fn: fn, delay: 0, args: args });
+                return;
+              }
+              if (typeof fn === 'function') {
+                fn.apply(window, args);
+              } else if (typeof fn === 'string') {
+                try { (0, eval)(fn); } catch (e) {}
+              }
+            }, d);
+            activeRealTimers[virtualId] = realId;
+            return virtualId;
+          };
+
+          window.clearTimeout = function(id) {
+            canceledTimeoutIds.add(id);
+            if (activeRealTimers[id]) {
+              origClearTimeout(activeRealTimers[id]);
+              delete activeRealTimers[id];
+            } else {
+              origClearTimeout(id);
+            }
+          };
+
+          window.setInterval = function(fn, delay) {
+            var args = Array.prototype.slice.call(arguments, 2);
+            return origSetInterval(function() {
+              if (isLogicFrozen()) return;
+              if (typeof fn === 'function') return fn.apply(window, args);
+            }, delay);
+          };
+
           if (origRAF) {
-            var lastFrozenFrame = 0;
             window.requestAnimationFrame = function(cb) {
               return origRAF(function(ts) {
-                if (window.__spPolicy.frozen && !domRunActive) {
-                  if (ts - lastFrozenFrame < 1000) return;
-                  lastFrozenFrame = ts;
+                if (isLogicFrozen()) {
+                  origSetTimeout(function() {
+                    if (!isLogicFrozen()) {
+                      origRAF(cb);
+                    } else {
+                      deferredTimeouts.push({ id: ++fakeTimeoutSeq, fn: function() { cb(performance.now()); }, delay: 0, args: [] });
+                    }
+                  }, 120);
+                  return;
                 }
                 return cb(ts);
               });
@@ -85,11 +179,13 @@ object PulseBridgeScript {
           };
 
           window.__resolvePulseGate = function(gateId, allowed, reason) {
+            window.__spFrozenLocks.delete(gateId);
             var resolver = window.__spPendingGates[gateId];
             if (resolver) {
               delete window.__spPendingGates[gateId];
               resolver({ allowed: !!allowed, reason: reason || '' });
             }
+            if (!isLogicFrozen()) flushDeferredTimeouts();
           };
 
           window.__studioPulseCutStreams = function() {
@@ -120,9 +216,11 @@ object PulseBridgeScript {
             return new Promise(function(resolve) {
               var id = 'g_' + (++gateSeq) + '_' + Date.now();
               window.__spPendingGates[id] = resolve;
+              window.__spFrozenLocks.add(id);
               try {
                 bridge.requestGate(id, String(url || ''), String(method || 'GET'), String(kind || 'fetch'));
               } catch (e) {
+                window.__spFrozenLocks.delete(id);
                 delete window.__spPendingGates[id];
                 resolve({ allowed: true, reason: '' });
               }
@@ -190,7 +288,7 @@ object PulseBridgeScript {
                    u.indexOf('sentry.io') !== -1;
           }
 
-          // 1. Instrument window.fetch with Freeze Gate
+          // 1. Instrument window.fetch with Request-Coupled Freeze Gate
           var origFetch = window.fetch;
           if (origFetch) {
             window.fetch = function(input, init) {
@@ -203,7 +301,11 @@ object PulseBridgeScript {
                   if (isTelemetryUrl(url)) {
                     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
                   }
-                  return Promise.reject(new DOMException(decision.reason || 'Frozen by StudioPulse', 'AbortError'));
+                  return Promise.reject(new DOMException(decision.reason || 'Blocked by StudioPulse', 'AbortError'));
+                }
+
+                if (!isAi) {
+                  inFlightFreezeRequests++;
                 }
 
                 var controller = new AbortController();
@@ -226,7 +328,12 @@ object PulseBridgeScript {
                   try { bridge.onAiRunStarted(extractPromptHint()); } catch (e) {}
                 }
 
-                return origFetch.call(this, input, nextInit).then(function(response) {
+                return origFetch.call(window, input, nextInit).then(function(response) {
+                  if (!isAi) {
+                    inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
+                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                  }
+
                   var contentType = (response.headers && response.headers.get('content-type')) || '';
                   if (window.__spPolicy.blockMedia && (contentType.indexOf('video/') === 0 || contentType.indexOf('audio/') === 0)) {
                     controller.abort('Media stream cut');
@@ -280,6 +387,10 @@ object PulseBridgeScript {
 
                   return response;
                 }).catch(function(err) {
+                  if (!isAi) {
+                    inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
+                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                  }
                   window.__spActiveAborts.delete(controller);
                   reportStreamCount();
                   throw err;
@@ -302,12 +413,37 @@ object PulseBridgeScript {
               var url = xhr.__spUrl || '';
               var method = xhr.__spMethod || 'GET';
               if (!url) return origSend.apply(xhr, arguments);
+              var isAi = isAiEndpoint(url, method);
               requestGate(url, method, 'xhr').then(function(decision) {
                 if (!decision.allowed) {
+                  if (isTelemetryUrl(url)) {
+                    try {
+                      Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                      Object.defineProperty(xhr, 'status', { value: 200, configurable: true });
+                      Object.defineProperty(xhr, 'responseText', { value: '{}', configurable: true });
+                      if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
+                      if (typeof xhr.onload === 'function') xhr.onload();
+                    } catch (e) {}
+                    return;
+                  }
                   try { xhr.abort(); } catch (e) {}
                   return;
                 }
-                try { origSend.call(xhr, body); } catch (e) {}
+                if (!isAi) {
+                  inFlightFreezeRequests++;
+                  var doneHandler = function() {
+                    xhr.removeEventListener('loadend', doneHandler);
+                    inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
+                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                  };
+                  xhr.addEventListener('loadend', doneHandler);
+                }
+                try { origSend.call(xhr, body); } catch (e) {
+                  if (!isAi) {
+                    inFlightFreezeRequests = Math.max(0, inFlightFreezeRequests - 1);
+                    if (!isLogicFrozen()) flushDeferredTimeouts();
+                  }
+                }
               });
             };
           }
@@ -388,7 +524,6 @@ object PulseBridgeScript {
           }
 
           // 6. DOM Observer for AI Studio Run/Stop + prefetch removal
-          var domRunActive = false;
           function checkAiStudioDom() {
             try {
               var stopBtn = document.querySelector('button[aria-label*="Stop"], button[mattooltip*="Stop"]');
@@ -444,6 +579,7 @@ object PulseBridgeScript {
             if (now - lastInteractionMs > 600) {
               lastInteractionMs = now;
               window.__spPolicy.frozen = false;
+              if (!isLogicFrozen()) flushDeferredTimeouts();
               try { bridge.onUserInteraction(); } catch (e) {}
             }
           }
